@@ -1,0 +1,301 @@
+"""Find public repositories with recent PR activity from GitHub contributors."""
+
+import argparse
+import gzip
+import io
+import json
+import logging
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+from email import message_from_bytes
+from http.client import HTTPException
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
+
+ROOT = Path(__file__).resolve().parents[1]
+API = "https://api.github.com"
+REPO_PREFIX = f"{API}/repos/"
+OUTSIDE_ASSOCIATIONS = {"NONE", "FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR", "CONTRIBUTOR"}
+REPOSITORIES_PER_SEARCH = 8
+GITHUB_LOGIN = re.compile(r"[a-zA-Z\d](?:[a-zA-Z\d-]{0,37}[a-zA-Z\d])?", re.ASCII)
+PR_SEARCH = """
+query($filter: String!, $cursor: String) {
+  search(type: ISSUE, query: $filter, first: 100, after: $cursor) {
+    issueCount
+    pageInfo { hasNextPage endCursor }
+    nodes {
+      ... on PullRequest {
+        id
+        authorAssociation
+        author { __typename login }
+        repository { nameWithOwner url isPrivate isArchived isDisabled }
+      }
+    }
+  }
+}
+"""
+
+
+def read_contributors(path):
+    contributors = set()
+    for number, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1):
+        entry = line.strip()
+        if not entry or entry.startswith("#"):
+            continue
+        entry = re.sub(r"^[-*+]\s+", "", entry).removeprefix("@")
+        if not GITHUB_LOGIN.fullmatch(entry):
+            raise ValueError(f"{path}:{number}: expected one GitHub username per line")
+        contributors.add(entry.lower())
+    if not contributors:
+        raise ValueError(f"{path}: add at least one GitHub username")
+    return sorted(contributors)
+
+
+class GitHub:
+    def __init__(self, token=None, cli=None):
+        self.cli = cli
+        self.headers = {"Accept": "application/vnd.github+json", "Accept-Encoding": "gzip"}
+        if token:
+            self.headers["Authorization"] = f"Bearer {token}"
+
+    def read_response(self, endpoint, body=None):
+        url = f"{API}{endpoint}"
+        if self.cli:
+            command = [self.cli, "api", "--include", "--hostname", "github.com"]
+            command.extend(["--method", "POST", "--input", "-"] if body else ["--method", "GET"])
+            result = subprocess.run(
+                [*command, endpoint], input=body, capture_output=True, timeout=60, check=False,
+            )
+            header, separator, payload = result.stdout.partition(b"\r\n\r\n")
+            if not separator:
+                header, separator, payload = result.stdout.partition(b"\n\n")
+            status_line, _, fields = header.partition(b"\n")
+            if not separator or not status_line.startswith(b"HTTP/"):
+                raise URLError(result.stderr.decode(errors="replace").strip() or "Invalid GitHub CLI response")
+            status = int(status_line.split()[1])
+            if status >= 400:
+                raise HTTPError(url, status, "Request failed", message_from_bytes(fields), io.BytesIO(payload))
+            return payload
+
+        headers = self.headers | {"Content-Type": "application/json"} if body else self.headers
+        with urlopen(Request(url, data=body, headers=headers), timeout=30) as response:
+            payload = response.read()
+            if response.headers.get("Content-Encoding") == "gzip":
+                payload = gzip.decompress(payload)
+            return payload
+
+    def get(self, path, **params):
+        endpoint = f"{path}?{urlencode(params)}" if params else path
+        return self.request(endpoint)
+
+    def request(self, endpoint, body=None):
+        for attempt in range(3):
+            try:
+                return json.loads(self.read_response(endpoint, body))
+            except HTTPError as exc:
+                message = exc.reason
+                try:
+                    message = json.loads(exc.read(4096)).get("message", message)
+                except (ValueError, HTTPException):
+                    pass
+                finally:
+                    exc.close()
+                failure = OSError(f"GitHub API returned {exc.code}: {message}")
+                if attempt == 2:
+                    raise failure from exc
+                if exc.code in {403, 429} and exc.headers.get("Retry-After"):
+                    delay = int(exc.headers["Retry-After"])
+                elif (
+                    exc.code in {403, 429}
+                    and exc.headers.get("X-RateLimit-Remaining") == "0"
+                    and exc.headers.get("X-RateLimit-Reset")
+                ):
+                    delay = math.ceil(int(exc.headers["X-RateLimit-Reset"]) - time.time())
+                elif exc.code in {429, 500, 502, 503, 504}:
+                    delay = 2**attempt
+                elif exc.code == 403 and "secondary rate limit" in message.lower():
+                    delay = 60 * 2**attempt
+                else:
+                    raise failure from exc
+                if delay > 120:
+                    raise failure from exc
+                logging.info("GitHub returned %d. Retrying in %d seconds.", exc.code, max(1, delay))
+                time.sleep(max(1, delay))
+            except (HTTPException, URLError, TimeoutError, ConnectionError, EOFError, subprocess.TimeoutExpired) as exc:
+                if attempt == 2:
+                    raise OSError(f"Could not read the GitHub API response: {exc}") from exc
+                time.sleep(2**attempt)
+
+    def search_prs(self, qualifiers, date_field, start, end):
+        query = f"is:pr is:public {qualifiers} {date_field}:{start}..{end}"
+        for page in range(1, 11):
+            try:
+                result = self.get("/search/issues", q=query, sort="created", order="asc", per_page=100, page=page)
+            except OSError as exc:
+                raise OSError(f"{exc} (search page {page}: {query})") from exc
+            if result["incomplete_results"] or result["total_count"] > 1000:
+                if page != 1 or start == end:
+                    raise ValueError(f"GitHub returned incomplete results for {query}")
+                midpoint = start + (end - start) // 2
+                yield from self.search_prs(qualifiers, date_field, start, midpoint)
+                yield from self.search_prs(qualifiers, date_field, midpoint + timedelta(days=1), end)
+                return
+            yield from result["items"]
+            if page * 100 >= result["total_count"] or not result["items"]:
+                return
+
+
+class AuthenticatedGitHub(GitHub):
+    def search_prs(self, qualifiers, date_field, start, end):
+        query = f"is:pr is:public {qualifiers} {date_field}:{start}..{end}"
+        cursor = None
+        while True:
+            body = json.dumps({"query": PR_SEARCH, "variables": {"filter": query, "cursor": cursor}}).encode()
+            result = self.request("/graphql", body)
+            if result.get("errors"):
+                messages = "; ".join(error["message"] for error in result["errors"])
+                raise OSError(f"GitHub could not complete this PR search ({query}): {messages}")
+            search = result["data"]["search"]
+            if search["issueCount"] > 1000:
+                if cursor is not None or start == end:
+                    raise ValueError(f"GitHub search exceeded 1,000 results for {query}")
+                midpoint = start + (end - start) // 2
+                yield from self.search_prs(qualifiers, date_field, start, midpoint)
+                yield from self.search_prs(qualifiers, date_field, midpoint + timedelta(days=1), end)
+                return
+            for pr in search["nodes"]:
+                if not pr:
+                    continue
+                repo = pr["repository"]
+                user = pr["author"] or {}
+                yield {
+                    "id": pr["id"],
+                    "repository_url": REPO_PREFIX + repo["nameWithOwner"],
+                    "author_association": pr["authorAssociation"],
+                    "user": {"type": user.get("__typename"), "login": user.get("login")},
+                    "repository": {
+                        "private": repo["isPrivate"], "archived": repo["isArchived"],
+                        "disabled": repo["isDisabled"], "html_url": repo["url"],
+                    },
+                }
+            page_info = search["pageInfo"]
+            if not page_info["hasNextPage"]:
+                return
+            next_cursor = page_info["endCursor"]
+            if not next_cursor or next_cursor == cursor:
+                raise ValueError(f"GitHub did not advance the cursor for {query}")
+            cursor = next_cursor
+
+
+def discover(github, contributors, today, seed_days, recent_days, min_merges, min_authors):
+    seed_start = today - timedelta(days=seed_days - 1)
+    recent_start = today - timedelta(days=recent_days - 1)
+    repositories = {}
+    for login in contributors:
+        for status, field in (("is:merged", "merged"), ("is:closed is:unmerged", "closed")):
+            for pr in github.search_prs(f"author:{login} {status}", field, seed_start, today):
+                name = pr["repository_url"].removeprefix(REPO_PREFIX)
+                repositories[name.lower()] = name
+
+    logging.info("Checking recent merges in %d candidate repositories.", len(repositories))
+    recent_prs = defaultdict(list)
+    names = sorted(repositories)
+    for offset in range(0, len(names), REPOSITORIES_PER_SEARCH):
+        if offset and offset % 40 == 0:
+            logging.info("Checked %d of %d repositories.", offset, len(names))
+        batch = names[offset:offset + REPOSITORIES_PER_SEARCH]
+        scopes = " ".join(f"repo:{repositories[name]}" for name in batch)
+        for pr in github.search_prs(f"{scopes} is:merged", "merged", recent_start, today):
+            name = pr["repository_url"].removeprefix(REPO_PREFIX).lower()
+            if name in batch:
+                recent_prs[name].append(pr)
+
+    matches = []
+    for name in names:
+        authors = set()
+        outside_authors = set()
+        merges = set()
+        for pr in recent_prs[name]:
+            user = pr.get("user") or {}
+            if user.get("type") != "User" or not user.get("login"):
+                continue
+            login = user["login"].lower()
+            if login.endswith("[bot]"):
+                continue
+            merges.add(pr["id"])
+            authors.add(login)
+            if pr.get("author_association") in OUTSIDE_ASSOCIATIONS:
+                outside_authors.add(login)
+        if len(merges) >= min_merges and len(authors) >= min_authors:
+            repo = recent_prs[name][0].get("repository") or github.get(f"/repos/{repositories[name]}")
+            if not (repo["private"] or repo["archived"] or repo["disabled"]):
+                matches.append((len(outside_authors), len(merges), len(authors), repo["html_url"]))
+
+    matches.sort(key=lambda match: (-match[0], -match[1], -match[2], match[3].lower()))
+    return [match[3] for match in matches], len(repositories)
+
+
+def write_links(path, links):
+    with NamedTemporaryFile(dir=path.parent, encoding="utf-8", mode="w", delete=False) as output:
+        temporary_path = Path(output.name)
+        try:
+            output.writelines(f"- <{link}>\n" for link in links)
+            output.close()
+            temporary_path.replace(path)
+        finally:
+            temporary_path.unlink(missing_ok=True)
+
+
+def positive_int(value):
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return number
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--seed-days", type=positive_int, default=180)
+    parser.add_argument("--recent-days", type=positive_int, default=90)
+    parser.add_argument("--min-merges", type=positive_int, default=10)
+    parser.add_argument("--min-authors", type=positive_int, default=5)
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+
+    try:
+        contributors = read_contributors(ROOT / "data" / "contributers.md")
+        token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+        cli = shutil.which("gh")
+        if cli:
+            status = subprocess.run(
+                [cli, "auth", "status", "--hostname", "github.com"],
+                capture_output=True, timeout=15, check=False,
+            )
+            if status.returncode != 0:
+                cli = None
+        github = AuthenticatedGitHub(token, cli) if token or cli else GitHub()
+        links, seen = discover(github, contributors, datetime.now(timezone.utc).date(), **vars(args))
+        write_links(ROOT / "repos.md", links)
+    except KeyboardInterrupt:
+        print("Discovery canceled.", file=sys.stderr)
+        return 130
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        print(f"Discovery failed: {exc}", file=sys.stderr)
+        return 1
+    print(f"Wrote {len(links)} of {seen} candidate repositories to repos.md.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
