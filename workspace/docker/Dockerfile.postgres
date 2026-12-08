@@ -1,0 +1,13 @@
+FROM postgres:17-bookworm
+
+COPY --chmod=0555 require-agent-user.sh /usr/local/bin/require-agent-user
+
+RUN groupadd --gid 10001 agent \
+    && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin agent \
+    && install -d -m 0700 -o 10001 -g 10001 "$PGDATA" \
+    && install -d -m 0750 -o 10001 -g 10001 /var/run/postgresql
+
+ENV HOME=/home/agent
+USER 10001:10001
+ENTRYPOINT ["/usr/local/bin/require-agent-user", "docker-entrypoint.sh"]
+CMD ["postgres"]

@@ -2,6 +2,7 @@
 
 import argparse
 import gzip
+import hashlib
 import io
 import json
 import logging
@@ -13,11 +14,12 @@ import subprocess
 import sys
 import time
 from collections import defaultdict
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from email import message_from_bytes
 from http.client import HTTPException
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, gettempdir
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -29,6 +31,7 @@ REPO_PREFIX = f"{API}/repos/"
 OUTSIDE_ASSOCIATIONS = {"NONE", "FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR", "CONTRIBUTOR"}
 REPOSITORIES_PER_SEARCH = 8
 GITHUB_LOGIN = re.compile(r"[a-zA-Z\d](?:[a-zA-Z\d-]{0,37}[a-zA-Z\d])?", re.ASCII)
+REPO_LINK = re.compile(r"https://github\.com/([a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+)/?")
 PR_SEARCH = """
 query($filter: String!, $cursor: String) {
   search(type: ISSUE, query: $filter, first: 100, after: $cursor) {
@@ -47,9 +50,9 @@ query($filter: String!, $cursor: String) {
 """
 
 
-def read_contributors(path):
+def parse_contributors(content, path):
     contributors = set()
-    for number, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1):
+    for number, line in enumerate(content.splitlines(), 1):
         entry = line.strip()
         if not entry or entry.startswith("#"):
             continue
@@ -57,9 +60,72 @@ def read_contributors(path):
         if not GITHUB_LOGIN.fullmatch(entry):
             raise ValueError(f"{path}:{number}: expected one GitHub username per line")
         contributors.add(entry.lower())
+    return contributors
+
+
+def read_contributors(path):
+    contributors = parse_contributors(path.read_text(encoding="utf-8-sig"), path)
     if not contributors:
         raise ValueError(f"{path}: add at least one GitHub username")
     return sorted(contributors)
+
+
+def read_repo_flags(path):
+    names = {}
+    seen = set()
+    for number, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        entry, *flags = line.strip().split(" | ")
+        entry = re.sub(r"^[-*+]\s+", "", entry)
+        link = re.fullmatch(r"\[[^\]]+\]\(([^)]+)\)", entry)
+        entry = link[1] if link else entry
+        url = REPO_LINK.fullmatch(entry.removeprefix("<").removesuffix(">"))
+        if not url or url[1].split("/")[1] in {".", ".."}:
+            raise ValueError(f"{path}:{number}: expected one GitHub repository URL")
+        name = url[1]
+        values = dict(flag.split("=", 1) for flag in flags)
+        if values and (values.keys() != {"contributors_checked", "processed"}
+                       or any(value not in {"yes", "no"} for value in values.values())):
+            raise ValueError(f"{path}:{number}: expected contributors_checked and processed flags")
+        if name.lower() not in seen:
+            names[name] = (values.get("contributors_checked") == "yes", values.get("processed") == "yes")
+            seen.add(name.lower())
+    return names
+
+
+def read_repos(path):
+    return list(read_repo_flags(path))
+
+
+@contextmanager
+def exclusive_update(path):
+    identity = os.path.normcase(str(path.resolve())).encode("utf-8")
+    lock_path = Path(gettempdir()) / f"david-{hashlib.sha256(identity).hexdigest()}.lock"
+    with lock_path.open("a+b") as lock:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise OSError(f"Another discovery process is updating {path.name}.") from exc
+        yield
+
+
+def mark_repos(path, repos, *, contributors_checked=False, processed=False):
+    selected = {repo.lower() for repo in repos}
+    with exclusive_update(path):
+        flags = read_repo_flags(path)
+        for repo, (checked, done) in flags.items():
+            if repo.lower() in selected:
+                flags[repo] = (checked or contributors_checked, done or processed)
+        write_repo_flags(path, flags)
 
 
 class GitHub:
@@ -246,15 +312,31 @@ def discover(github, contributors, today, seed_days, recent_days, min_merges, mi
     return [match[3] for match in matches], len(repositories)
 
 
-def write_links(path, links):
+def write_repo_flags(path, flags):
     with NamedTemporaryFile(dir=path.parent, encoding="utf-8", mode="w", delete=False) as output:
         temporary_path = Path(output.name)
         try:
-            output.writelines(f"- <{link}>\n" for link in links)
+            for repo, (checked, processed) in flags.items():
+                output.write(
+                    f"- <https://github.com/{repo}> | contributors_checked={'yes' if checked else 'no'}"
+                    f" | processed={'yes' if processed else 'no'}\n"
+                )
             output.close()
             temporary_path.replace(path)
         finally:
             temporary_path.unlink(missing_ok=True)
+
+
+def write_links(path, links):
+    with exclusive_update(path):
+        flags = read_repo_flags(path) if path.exists() else {}
+        known = {repo.lower() for repo in flags}
+        for link in links:
+            repo = link.removeprefix("https://github.com/")
+            if repo.lower() not in known:
+                flags[repo] = (False, False)
+                known.add(repo.lower())
+        write_repo_flags(path, flags)
 
 
 def positive_int(value):
@@ -262,6 +344,23 @@ def positive_int(value):
     if number < 1:
         raise argparse.ArgumentTypeError("must be at least 1")
     return number
+
+
+def github_client(*, require_auth=False):
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    cli = shutil.which("gh")
+    if cli:
+        status = subprocess.run(
+            [cli, "auth", "status", "--hostname", "github.com"],
+            capture_output=True, timeout=15, check=False,
+        )
+        if status.returncode != 0:
+            cli = None
+    if token or cli:
+        return AuthenticatedGitHub(token, cli)
+    if require_auth:
+        raise OSError("Sign in with gh auth login or set GH_TOKEN to search GitHub.")
+    return GitHub()
 
 
 def main():
@@ -275,16 +374,7 @@ def main():
 
     try:
         contributors = read_contributors(ROOT / "data" / "contributers.md")
-        token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
-        cli = shutil.which("gh")
-        if cli:
-            status = subprocess.run(
-                [cli, "auth", "status", "--hostname", "github.com"],
-                capture_output=True, timeout=15, check=False,
-            )
-            if status.returncode != 0:
-                cli = None
-        github = AuthenticatedGitHub(token, cli) if token or cli else GitHub()
+        github = github_client()
         links, seen = discover(github, contributors, datetime.now(timezone.utc).date(), **vars(args))
         write_links(ROOT / "repos.md", links)
     except KeyboardInterrupt:
