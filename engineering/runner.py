@@ -1,6 +1,7 @@
 """Run a command against a pinned public GitHub commit in a disposable sandbox."""
 
 import argparse
+import json
 import os
 import re
 import subprocess
@@ -10,6 +11,8 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from engineering.sandbox import IMAGES, sandbox
+from engineering import dependencies
+from engineering.tools import AgentTools
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -42,7 +45,7 @@ def _snapshot(directory, commit, runtime):
 
 
 @contextmanager
-def repository_session(repository, commit, runtime):
+def repository_session(repository, commit, runtime, *, profile=None):
     if not re.fullmatch(r"[\w-]+/[\w.-]+", repository, re.ASCII) or (
         repository.split("/")[1] in {".", ".."}
     ):
@@ -51,6 +54,10 @@ def repository_session(repository, commit, runtime):
         raise ValueError("Expected a full Git commit SHA")
     if runtime not in IMAGES:
         raise ValueError("Unknown engineering runtime")
+    if profile is not None and (runtime != "php" or profile not in dependencies.PROFILES):
+        raise ValueError("Dependency profiles currently require PHP")
+    if profile == "laravel-database" and repository != "laravel/framework":
+        raise ValueError("The Laravel profile requires laravel/framework")
     for directory in (REPOSITORIES.parent, REPOSITORIES):
         directory.mkdir(exist_ok=True)
         if directory.is_symlink() or directory.resolve() != directory:
@@ -60,15 +67,55 @@ def repository_session(repository, commit, runtime):
         git = ["git", "-C", directory]
         subprocess.run([*git, "init", "--bare", "--quiet", "--template="],
                        env=_git_env(), check=True, timeout=15)
+        info = Path(directory) / "info"
+        info.mkdir(exist_ok=True)
+        # Preserve the exact test tree and blob bytes regardless of checkout filters.
+        (info / "attributes").write_bytes(
+            b"* -export-ignore -export-subst -text -eol -filter -ident -working-tree-encoding\n"
+        )
         subprocess.run([*git, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules",
                         "--depth=1", f"https://github.com/{repository}.git", commit],
                        env=_git_env(), check=True, timeout=120)
+        if profile:
+            def blob(path):
+                obj = f"{commit}:{path}"
+                size = int(subprocess.check_output([*git, "cat-file", "-s", obj],
+                                                   env=_git_env(), timeout=10))
+                if size > 1024 * 1024:
+                    raise ValueError(f"{path} exceeds 1 MiB")
+                return subprocess.check_output([*git, "cat-file", "blob", obj],
+                                                env=_git_env(), timeout=10)
+
+            locked = subprocess.check_output([*git, "ls-tree", commit, "--", "composer.lock"],
+                                             env=_git_env(), timeout=10)
+            source = json.loads(blob("composer.json"))
+            if profile == "laravel-database":
+                match = re.search(rb"const VERSION = '([0-9]+\.[0-9]+\.[0-9]+)';",
+                                  blob("src/Illuminate/Foundation/Application.php"))
+                if not match or not isinstance(source, dict):
+                    raise ValueError("Missing Laravel framework version")
+                source["version"] = match[1].decode()
+            lock = json.loads(blob("composer.lock")) if locked else None
+            if locked and lock is None:
+                raise ValueError("Empty Composer lock")
+            bundle = dependencies.resolve(source, lock, profile)
         with _snapshot(directory, commit, runtime) as session:
+            if profile:
+                dependencies.install(session, bundle)
             yield session
+
+
+@contextmanager
+def agent_session(repository, commit, runtime, *, profile=None):
+    """Expose only AgentTools.call to the model, keeping setup and export trusted."""
+    with repository_session(repository, commit, runtime, profile=profile) as session:
+        yield AgentTools(session)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--deps", choices=dependencies.PROFILES)
+    parser.add_argument("--patch-out", type=Path, help="Save a text patch to a new host file")
     parser.add_argument("runtime", choices=IMAGES)
     parser.add_argument("repository")
     parser.add_argument("commit")
@@ -77,8 +124,13 @@ def main():
     if not args.command:
         parser.error("Provide a command to run inside the container")
     try:
-        with repository_session(args.repository, args.commit, args.runtime) as session:
+        with repository_session(args.repository, args.commit, args.runtime, profile=args.deps) as session:
+            tools = AgentTools(session) if args.patch_out else None
             result = session.run_command(args.command)
+            if tools:
+                patch = tools.get_diff()
+                with args.patch_out.open("xb") as output:
+                    output.write(patch.encode("utf-8"))
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         print(f"Sandbox failed: {error}", file=sys.stderr)
         return 1

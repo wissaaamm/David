@@ -63,7 +63,7 @@ class Session:
         """Execute an argument vector inside this session. stderr is merged into stdout."""
         return self._execute(argv, timeout, subprocess.DEVNULL)
 
-    def _execute(self, argv, timeout, stdin):
+    def _execute(self, argv, timeout, stdin, *, limit=MAX_OUTPUT):
         if self._closed:
             raise RuntimeError("Sandbox is closed")
         if not isinstance(argv, (list, tuple)) or not argv or not all(
@@ -83,8 +83,8 @@ class Session:
         # Drain even after truncation so verbose tests cannot fill the host's memory.
         def drain(stream):
             while chunk := stream.read(65536):
-                if len(output) <= MAX_OUTPUT:
-                    output.extend(chunk[:MAX_OUTPUT + 1 - len(output)])
+                if len(output) <= limit:
+                    output.extend(chunk[:limit + 1 - len(output)])
 
         with subprocess.Popen(args, stdin=stdin, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT) as process:
@@ -102,12 +102,17 @@ class Session:
         if time.monotonic() >= self._deadline:
             self._close()
             raise TimeoutError("Sandbox expired")
-        return Result(code, bytes(output[:MAX_OUTPUT]), len(output) > MAX_OUTPUT)
+        return Result(code, bytes(output[:limit]), len(output) > limit)
+
+    def _input(self, argv, data, *, timeout=60):
+        with tempfile.TemporaryFile() as stream:
+            stream.write(data)
+            stream.seek(0)
+            return self._execute(argv, timeout, stream)
 
 
 @contextmanager
-def sandbox(runtime, archive):
-    """Load a trusted controller's Git tar stream into a fresh, unmounted workspace."""
+def _container(runtime, *, resolver=False):
     if runtime not in IMAGES:
         raise ValueError("Unknown engineering runtime")
     name = "david-" + uuid.uuid4().hex
@@ -117,14 +122,25 @@ def sandbox(runtime, archive):
         docker = ["docker", "--config", config, "--host", host]
         session = Session(docker, name, time.monotonic() + SESSION_SECONDS)
         try:
-            subprocess.run([*docker, *_launch(name, IMAGES[runtime])], check=True,
+            launch = _launch(name, IMAGES[runtime])
+            if resolver:
+                # Private to dependency preparation. Never load a checkout in this container.
+                launch[launch.index("--network=none")] = "--network=bridge"
+            subprocess.run([*docker, *launch], check=True,
                            timeout=30, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
-            result = session._execute(
-                ["/bin/tar", "--extract", "--no-same-owner", "--no-same-permissions", "-f", "-"],
-                120, archive,
-            )
-            if result.returncode:
-                raise RuntimeError(f"Snapshot import failed: {result.output[:500]!r}")
             yield session
         finally:
             session._close()
+
+
+@contextmanager
+def sandbox(runtime, archive):
+    """Load a trusted controller's Git tar stream into a fresh, unmounted workspace."""
+    with _container(runtime) as session:
+        result = session._execute(
+            ["/bin/tar", "--extract", "--no-same-owner", "--no-same-permissions", "-f", "-"],
+            120, archive,
+        )
+        if result.returncode:
+            raise RuntimeError(f"Snapshot import failed: {result.output[:500]!r}")
+        yield session
