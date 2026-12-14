@@ -1,0 +1,130 @@
+"""Disposable Docker sessions. Only the controller chooses the snapshot and runtime."""
+
+import os
+import subprocess
+import tempfile
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+from dataclasses import dataclass
+
+
+IMAGES = {
+    "cpp": "opensource-cpp:ubuntu24.04",
+    "go": "opensource-go:1",
+    "java": "opensource-java:25",
+    "node": "opensource-node:24",
+    "php": "opensource-php:8.4",
+    "python": "opensource-python:3.13",
+    "rust": "opensource-rust:1",
+}
+IDENTITY = "10001:10001"
+SESSION_SECONDS = 300
+MAX_OUTPUT = 1024 * 1024
+WORKDIR = "/workspace"
+
+
+def _launch(name, image):
+    args = [
+        "run", "--detach", "--rm", "--init", "--name", name, "--pull=never",
+        "--user", IDENTITY, "--network=none", "--read-only", "--cap-drop=ALL",
+        "--security-opt=no-new-privileges", "--pids-limit=128", "--memory=2g",
+        "--memory-swap=2g", "--cpus=2", "--log-driver=none", "--no-healthcheck",
+        "--workdir", WORKDIR, "--env", "HOME=/home/agent",
+    ]
+    for path, size in [(WORKDIR, "1g"), ("/tmp", "256m"), ("/home/agent", "128m"),
+                       ("/build", "512m")]:
+        args.extend(["--tmpfs", f"{path}:rw,nosuid,nodev,uid=10001,gid=10001,mode=0700,size={size}"])
+    return [*args, image, "/bin/sleep", str(SESSION_SECONDS)]
+
+
+@dataclass(frozen=True)
+class Result:
+    returncode: int
+    output: bytes
+    truncated: bool
+
+
+class Session:
+    def __init__(self, docker, name, deadline):
+        self._docker = docker
+        self._name = name
+        self._deadline = deadline
+        self._closed = False
+
+    def _close(self):
+        if not self._closed:
+            subprocess.run([*self._docker, "rm", "--force", self._name], check=True,
+                           timeout=20, stdout=subprocess.DEVNULL)
+            self._closed = True
+
+    def run_command(self, argv, *, timeout=SESSION_SECONDS):
+        """Execute an argument vector inside this session. stderr is merged into stdout."""
+        return self._execute(argv, timeout, subprocess.DEVNULL)
+
+    def _execute(self, argv, timeout, stdin):
+        if self._closed:
+            raise RuntimeError("Sandbox is closed")
+        if not isinstance(argv, (list, tuple)) or not argv or not all(
+            isinstance(arg, str) and "\0" not in arg for arg in argv
+        ) or not argv[0]:
+            raise ValueError("Expected a nonempty command argument vector")
+        if not 0 < timeout <= SESSION_SECONDS:
+            raise ValueError("Invalid command timeout")
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            self._close()
+            raise TimeoutError("Sandbox expired")
+        args = [*self._docker, "exec", "--interactive", "--user", IDENTITY,
+                "--workdir", WORKDIR, self._name, *argv]
+        output = bytearray()
+
+        # Drain even after truncation so verbose tests cannot fill the host's memory.
+        def drain(stream):
+            while chunk := stream.read(65536):
+                if len(output) <= MAX_OUTPUT:
+                    output.extend(chunk[:MAX_OUTPUT + 1 - len(output)])
+
+        with subprocess.Popen(args, stdin=stdin, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT) as process:
+            reader = threading.Thread(target=drain, args=(process.stdout,), daemon=True)
+            reader.start()
+            try:
+                code = process.wait(timeout=min(timeout, remaining))
+            except BaseException:
+                # Killing docker exec alone leaves the workload running.
+                process.kill()
+                self._close()
+                raise
+            finally:
+                reader.join()
+        if time.monotonic() >= self._deadline:
+            self._close()
+            raise TimeoutError("Sandbox expired")
+        return Result(code, bytes(output[:MAX_OUTPUT]), len(output) > MAX_OUTPUT)
+
+
+@contextmanager
+def sandbox(runtime, archive):
+    """Load a trusted controller's Git tar stream into a fresh, unmounted workspace."""
+    if runtime not in IMAGES:
+        raise ValueError("Unknown engineering runtime")
+    name = "david-" + uuid.uuid4().hex
+    # Ignore user Docker contexts and automatic proxy/credential injection.
+    host = "npipe:////./pipe/docker_engine" if os.name == "nt" else "unix:///var/run/docker.sock"
+    with tempfile.TemporaryDirectory(prefix="david-docker-") as config:
+        docker = ["docker", "--config", config, "--host", host]
+        session = Session(docker, name, time.monotonic() + SESSION_SECONDS)
+        try:
+            subprocess.run([*docker, *_launch(name, IMAGES[runtime])], check=True,
+                           timeout=30, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+            result = session._execute(
+                ["/bin/tar", "--extract", "--no-same-owner", "--no-same-permissions", "-f", "-"],
+                120, archive,
+            )
+            if result.returncode:
+                raise RuntimeError(f"Snapshot import failed: {result.output[:500]!r}")
+            yield session
+        finally:
+            session._close()
