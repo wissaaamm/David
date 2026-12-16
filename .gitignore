@@ -4,4 +4,7 @@ contributers.md
 /workspace/contributor-discovery/
 /workspace/repositories/
 /workspace/reproductions/
+/.venv/
+/engineering.local.toml
+/workspace/engineering/
 */__pycache__/*

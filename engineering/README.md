@@ -68,6 +68,114 @@ binary files fail export. Root dependency and cache paths listed in
 `engineering.tools.EXCLUDED` are omitted. This is a diff filter. Commands can
 still modify files in the disposable copy.
 
+## Choose an engineering model
+
+Run setup from David's root on a fresh checkout. Both adapters share the
+Python argument validators. Only Copilot needs the SDK runtime download.
+
+```powershell
+py -B -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r engineering/requirements.txt
+$python = '.\.venv\Scripts\python.exe'
+```
+
+### Antigravity (agy)
+
+Use a signed-in Antigravity CLI on PATH. Run `agy login` if needed. The
+following checks use your account catalog and send no model prompts.
+
+```powershell
+& $python -B -m engineering.agent --provider agy --list-models
+& $python -B -m engineering.agent --provider agy --model gemini-4-hydrogen --effort low --check-model
+& $python -B -m engineering.agent --provider agy --model gemini-4-hydrogen-high --check-model
+```
+
+Choose either the full ID or a family plus `--effort` (alias
+`--reasoning-effort`). The current Hydrogen choices are `low`, `medium`,
+`high` and `xhigh`. David takes the available combinations from `agy models`
+each time. Unsupported choices stop before Docker starts.
+
+To save a choice, create the Git-ignored `engineering.local.toml` in David's
+root. With this example, `--effort high` overrides only the level for one run.
+Changing providers on the command line clears the other provider's defaults.
+
+```toml
+[engineering]
+provider = "agy"
+model = "gemini-4-hydrogen"
+effort = "low"
+```
+
+David starts a temporary CLI workspace with a custom agent, session-only
+permission denials and a hook. The profile and hook allow Antigravity's
+`finish` only to submit one structured decision per turn. David checks the
+workspace, agent, model variant, permission mode and JSON schema before
+sending task data. The CLI's startup tool list includes other native tools
+even with a restricted profile. A startup check cannot prove their absence.
+David stops if the stream reports any other native tool call. Python validates
+JSON decisions and executes only David's five operations in the sandbox.
+Identical repeated decisions in one response run once. Conflicting ones
+stop the session. Usage is cumulative across the conversation.
+
+### Copilot
+
+The adapter uses the signed-in GitHub account and the Python SDK's
+version-matched runtime. Downloading it leaves the system CLI unchanged.
+
+List the account's choices and check one without sending a prompt, fetching
+a repository or starting Docker. If authentication is missing, use
+`copilot login`. Use the exact ID in the first column.
+
+```powershell
+& $python -m copilot download-runtime
+& $python -B -m engineering.agent --provider copilot --list-models
+& $python -B -m engineering.agent --provider copilot --check-model --model auto
+```
+
+Copilot Student offers Auto only. With `auto`, GitHub picks the underlying
+model. If the account offers named models, pass one of those IDs to pin
+the selection. David rejects unavailable IDs and never silently switches to
+Auto. A successful check confirms session setup and the tool list. It does
+not test inference or guarantee remaining quota.
+
+To save a default, create `engineering.local.toml` at the repository root.
+This file is ignored by Git. A command-line `--model` overrides the saved
+model for one run. Without either, the task stops before contacting Copilot.
+
+```toml
+[engineering]
+provider = "copilot"
+model = "auto"
+```
+
+### Run one task
+
+The following example uses Antigravity allowance, downloads Laravel and its PHP
+dependencies, and starts the offline sandbox with PostgreSQL. It sends the
+task and requested tool results to the selected provider. Use only public
+project data. To use Copilot, replace the first line's provider, model and
+effort options with `--provider copilot --model auto`.
+
+```powershell
+& $python -B -m engineering.agent --provider agy --model gemini-4-hydrogen --effort low `
+    --repo laravel/framework --commit 8f9cef6f7626f327433fee8ddf87f9c7f451c869 `
+    --runtime php --deps laravel-database --postgres `
+    --task "Investigate Laravel #54401. Eager loading a MorphMany with an integer parent and VARCHAR morph ID fails on PostgreSQL with 42883. Add a regression test and a focused fix preserving integer relationships."
+```
+
+The provider receives only the sandbox call function. Each adapter
+limits a task to 35 tool calls and 240 seconds within the sandbox
+lifetime. It stops on reported usage of 150,000 input or 15,000 output tokens.
+Usage events arrive after requests, so these thresholds can be exceeded.
+Individual results sent to the model are clipped at 32,000 characters.
+
+Each run writes `result.json` under `workspace/engineering/run-*/`. A completed
+turn records the requested selection, model IDs reported in usage events,
+token counts, tool-call count and model summary. David captures the full
+`changes.patch` before cleanup when the sandbox is still accessible. An
+incomplete run can leave a partial patch. Review all patches as untrusted.
+The model's summary and the presence of a diff do not establish test success.
+
 ## PHP dependency preparation
 
 ```powershell
@@ -136,10 +244,15 @@ errors also exit nonzero and do not produce a completed report.
 
 ## Tests
 
+Use the virtual environment above for adapter coverage. The tests use
+simulated model responses and require no Copilot credits.
+
 ```powershell
-py -B -m unittest engineering.test_sandbox engineering.test_tools engineering.test_postgres
+$python = '.\.venv\Scripts\python.exe'
+$tests = 'discovery.test_contributor_resume', 'evaluate.test_evaluate_repos', 'engineering.test_sandbox', 'engineering.test_tools', 'engineering.test_postgres', 'engineering.test_agent'
+& $python -B -m unittest @tests
 $env:DAVID_DOCKER_TEST = '1'
-py -B -m unittest engineering.test_sandbox engineering.test_tools engineering.test_postgres
+& $python -B -m unittest @tests
 ```
 
 The second run includes offline fixtures for all seven runtimes and PostgreSQL.
