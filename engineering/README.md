@@ -11,8 +11,8 @@ The trusted controller selects the public GitHub repository, full commit SHA and
 runtime (`cpp`, `go`, `java`, `node`, `php`, `python` or `rust`). It fetches into
 a temporary bare repository in `workspace/repositories` and streams a Git archive
 into the container. Export filters are disabled to preserve tracked tests and
-source bytes. Git history, submodules, LFS downloads and database services are
-excluded. Dependency preparation is opt-in.
+source bytes. Git history, submodules and LFS downloads are excluded.
+Dependency preparation and PostgreSQL are opt-in.
 The host needs GitHub access and enough free disk space for the shallow fetch.
 
 For multiple commands in one session, use the Python API from trusted code.
@@ -92,12 +92,55 @@ container, where Composer generates the autoloader. Use the PHP interpreter
 for vendor scripts on the temporary filesystem. Unlocked dependencies are
 resolved afresh each run and may change. No package cache is persisted.
 
+## Disposable PostgreSQL 17
+
+Add `--postgres` before the runtime, or pass `postgres=True` to
+`repository_session` or `agent_session`. The runtime needs a PostgreSQL client
+driver. The PHP image includes both PDO PostgreSQL and pgsql.
+
+```powershell
+docker build -t opensource-postgres:17 -f workspace/docker/Dockerfile.postgres workspace/docker
+py -B -m engineering.runner --postgres php laravel/framework 8f9cef6f7626f327433fee8ddf87f9c7f451c869 php -r "echo pg_version(pg_connect('application_name=check'))['server'];"
+```
+
+Each session gets a fresh database named `david` owned by the non-superuser
+role `david`. The controller waits for a successful query before starting the
+client. Both containers stay offline. The client mounts a private Unix socket
+directory read-only at `/var/run/postgresql`. The server accepts only the test
+role and database on this socket. No TCP port is opened.
+
+The controller sets `PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER` and the matching
+Laravel `DB_*` variables with an empty password. The dependency resolver has
+no access to the database. Commands in the same session share data. Database
+files live in a 512 MiB tmpfs. On context exit, the controller removes the
+client, database container and socket volume in that order.
+
+### Laravel framework issue 54401
+
+Run the pinned baseline with GitHub and Composer access on the host and
+resolver, respectively. This uses the PHP and PostgreSQL images.
+
+```powershell
+py -B -m engineering.reproduce_laravel_54401
+```
+
+Exit code 0 means the original failure was reproduced. Eager loading a VARCHAR
+morph ID must generate an integer `IN (1)` and PostgreSQL error `42883`.
+Direct VARCHAR loading and both integer cases must each return only row 10.
+The fixture includes rows for a different parent and a different morph type.
+
+Each completed run prints JSON and saves a timestamped copy in
+`workspace/reproductions/` with the commit, versions, SQL, bindings and results.
+A changed outcome records `"reproduced": false` and exits 1. Setup or fixture
+errors also exit nonzero and do not produce a completed report.
+
 ## Tests
 
 ```powershell
-py -B -m unittest engineering.test_sandbox engineering.test_tools
+py -B -m unittest engineering.test_sandbox engineering.test_tools engineering.test_postgres
 $env:DAVID_DOCKER_TEST = '1'
-py -B -m unittest engineering.test_sandbox engineering.test_tools
+py -B -m unittest engineering.test_sandbox engineering.test_tools engineering.test_postgres
 ```
 
-The second run includes disposable offline fixtures for all seven images.
+The second run includes offline fixtures for all seven runtimes and PostgreSQL.
+The Laravel reproduction is separate because it downloads dependencies.

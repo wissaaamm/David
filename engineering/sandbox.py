@@ -6,7 +6,7 @@ import tempfile
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 
 
@@ -25,18 +25,22 @@ MAX_OUTPUT = 1024 * 1024
 WORKDIR = "/workspace"
 
 
-def _launch(name, image):
-    args = [
+def _policy(name):
+    return [
         "run", "--detach", "--rm", "--init", "--name", name, "--pull=never",
         "--user", IDENTITY, "--network=none", "--read-only", "--cap-drop=ALL",
         "--security-opt=no-new-privileges", "--pids-limit=128", "--memory=2g",
         "--memory-swap=2g", "--cpus=2", "--log-driver=none", "--no-healthcheck",
-        "--workdir", WORKDIR, "--env", "HOME=/home/agent",
+        "--env", "HOME=/home/agent",
     ]
+
+
+def _launch(name, image, *, options=()):
+    args = [*_policy(name), "--workdir", WORKDIR]
     for path, size in [(WORKDIR, "1g"), ("/tmp", "256m"), ("/home/agent", "128m"),
                        ("/build", "512m")]:
         args.extend(["--tmpfs", f"{path}:rw,nosuid,nodev,uid=10001,gid=10001,mode=0700,size={size}"])
-    return [*args, image, "/bin/sleep", str(SESSION_SECONDS)]
+    return [*args, *options, image, "/bin/sleep", str(SESSION_SECONDS)]
 
 
 @dataclass(frozen=True)
@@ -112,17 +116,23 @@ class Session:
 
 
 @contextmanager
-def _container(runtime, *, resolver=False):
+def _container(runtime, *, resolver=False, postgres=False):
     if runtime not in IMAGES:
         raise ValueError("Unknown engineering runtime")
+    if postgres and resolver:
+        raise ValueError("The dependency resolver cannot use PostgreSQL")
     name = "david-" + uuid.uuid4().hex
     # Ignore user Docker contexts and automatic proxy/credential injection.
     host = "npipe:////./pipe/docker_engine" if os.name == "nt" else "unix:///var/run/docker.sock"
-    with tempfile.TemporaryDirectory(prefix="david-docker-") as config:
+    with tempfile.TemporaryDirectory(prefix="david-docker-") as config, ExitStack() as stack:
         docker = ["docker", "--config", config, "--host", host]
+        options = ()
+        if postgres:
+            from engineering.postgres import database
+            options = stack.enter_context(database(docker, name))
+        launch = _launch(name, IMAGES[runtime], options=options)
         session = Session(docker, name, time.monotonic() + SESSION_SECONDS)
         try:
-            launch = _launch(name, IMAGES[runtime])
             if resolver:
                 # Private to dependency preparation. Never load a checkout in this container.
                 launch[launch.index("--network=none")] = "--network=bridge"
@@ -134,9 +144,9 @@ def _container(runtime, *, resolver=False):
 
 
 @contextmanager
-def sandbox(runtime, archive):
+def sandbox(runtime, archive, *, postgres=False):
     """Load a trusted controller's Git tar stream into a fresh, unmounted workspace."""
-    with _container(runtime) as session:
+    with _container(runtime, postgres=postgres) as session:
         result = session._execute(
             ["/bin/tar", "--extract", "--no-same-owner", "--no-same-permissions", "-f", "-"],
             120, archive,

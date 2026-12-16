@@ -30,12 +30,12 @@ def _git_env():
 
 
 @contextmanager
-def _snapshot(directory, commit, runtime):
+def _snapshot(directory, commit, runtime, *, postgres=False):
     # Never check out repository-controlled files or extract the archive on the host.
     command = ["git", "-C", str(directory), "archive", "--format=tar", commit]
     with subprocess.Popen(command, env=_git_env(), stdout=subprocess.PIPE) as git:
         try:
-            with sandbox(runtime, git.stdout) as session:
+            with sandbox(runtime, git.stdout, postgres=postgres) as session:
                 if git.wait(timeout=15):
                     raise RuntimeError("Git archive failed")
                 yield session
@@ -45,7 +45,7 @@ def _snapshot(directory, commit, runtime):
 
 
 @contextmanager
-def repository_session(repository, commit, runtime, *, profile=None):
+def repository_session(repository, commit, runtime, *, profile=None, postgres=False):
     if not re.fullmatch(r"[\w-]+/[\w.-]+", repository, re.ASCII) or (
         repository.split("/")[1] in {".", ".."}
     ):
@@ -99,22 +99,23 @@ def repository_session(repository, commit, runtime, *, profile=None):
             if locked and lock is None:
                 raise ValueError("Empty Composer lock")
             bundle = dependencies.resolve(source, lock, profile)
-        with _snapshot(directory, commit, runtime) as session:
+        with _snapshot(directory, commit, runtime, postgres=postgres) as session:
             if profile:
                 dependencies.install(session, bundle)
             yield session
 
 
 @contextmanager
-def agent_session(repository, commit, runtime, *, profile=None):
+def agent_session(repository, commit, runtime, *, profile=None, postgres=False):
     """Expose only AgentTools.call to the model, keeping setup and export trusted."""
-    with repository_session(repository, commit, runtime, profile=profile) as session:
+    with repository_session(repository, commit, runtime, profile=profile, postgres=postgres) as session:
         yield AgentTools(session)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--deps", choices=dependencies.PROFILES)
+    parser.add_argument("--postgres", action="store_true", help="Attach a private PostgreSQL database")
     parser.add_argument("--patch-out", type=Path, help="Save a text patch to a new host file")
     parser.add_argument("runtime", choices=IMAGES)
     parser.add_argument("repository")
@@ -124,7 +125,8 @@ def main():
     if not args.command:
         parser.error("Provide a command to run inside the container")
     try:
-        with repository_session(args.repository, args.commit, args.runtime, profile=args.deps) as session:
+        with repository_session(args.repository, args.commit, args.runtime,
+                                profile=args.deps, postgres=args.postgres) as session:
             tools = AgentTools(session) if args.patch_out else None
             result = session.run_command(args.command)
             if tools:
