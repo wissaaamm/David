@@ -12,7 +12,9 @@ runtime (`cpp`, `go`, `java`, `node`, `php`, `python` or `rust`). It fetches int
 a temporary bare repository in `workspace/repositories` and streams a Git archive
 into the container. Export filters are disabled to preserve tracked tests and
 source bytes. Git history, submodules and LFS downloads are excluded.
-Dependency preparation and PostgreSQL are opt-in.
+With a named runtime, the low-level runner prepares dependencies only when
+`--deps` is supplied. Use `auto` in place of the runtime for automatic
+selection. PostgreSQL always requires `--postgres`.
 The host needs GitHub access and enough free disk space for the shallow fetch.
 
 For multiple commands in one session, use the Python API from trusted code.
@@ -36,6 +38,76 @@ a read-only root, dropped capabilities, no privilege escalation, 2 CPUs,
 `/workspace` (1 GiB), `/build`, `/tmp` and `/home/agent`. Commands share state
 for up to five minutes total. Closing the session or timing out discards edits.
 Collect any intended changes before leaving the context.
+
+## Environment detection and preflight
+
+Set `$repo` to a public GitHub owner/repository and `$sha` to its full
+40-character commit. These commands use no model or provider login.
+
+```powershell
+$python = '.\.venv\Scripts\python.exe'
+& $python -B -m engineering.preflight --repo $repo --commit $sha --detect-only
+& $python -B -m engineering.preflight --repo $repo --commit $sha
+```
+
+The first command fetches the pinned tree, inspects regular root files and
+prints `DETECTED` with the runtime, manifest names, package or build tools
+and dependency profile. It requires GitHub access only. The second command
+prepares the environment, probes it in Docker and prints `READY` or
+`BLOCKED` with a reason. A blocked check exits nonzero. Use `--plan .\plan.json`
+to run the targeted command from a trusted verification plan if present.
+
+The agent and standalone verifier default to `--runtime auto --deps auto`.
+David recognizes Python, PHP, Node, Go, Rust, Java and C++ projects. It uses
+root manifest names first and falls back to root source extensions. Ambiguous
+or unknown projects need an explicit `--runtime`. Detection selects one of
+the locally installed images. It does not build new images or switch versions.
+Use `--deps none` for a self-contained project or specify `pip`, `composer`
+or `laravel-database`. Automatic PHP selection uses Composer when present
+and the specialized profile for an unlocked laravel/framework checkout.
+
+Before sending an engineering prompt, David runs preflight in a separate
+original snapshot. Python checks installed dependencies with `pip check`,
+imports a matching project module when identifiable and asks pytest to
+collect tests and run up to three. PHP checks Composer autoloading when
+configured and runs a discovered PHPUnit test. For Laravel the default
+sample comes from DatabaseEloquentMorphTest. When PostgreSQL is requested,
+the Python or PHP client must also execute a query. Python needs psycopg
+or psycopg2. A trusted targeted JUnit command replaces the automatic sample
+and is required for other runtimes, whose dependencies must already be
+available. The test command has a 60-second limit.
+
+A pre-existing assertion failure is recorded and can still reach the
+engineering agent. Missing imports, test errors, invalid reports, empty or
+entirely skipped samples and setup failures block inference. See the
+`preflight` section of the agent's `result.json` for the environment and
+sample counts or failure reason. The model catalog may be queried before
+setup. A successful probe starts a clean agent session. Independent patch
+verification still requires a trusted verification plan.
+
+### Python dependency preparation
+
+The pip profile reads static `[project].dependencies`, test, tests, testing
+and dev groups in `[project.optional-dependencies]` and `[dependency-groups]`,
+and simple root files named `requirements.txt`, `requirements-test.txt`,
+`requirements-tests.txt`, `test-requirements.txt` or `requirements-dev.txt`.
+It combines up to 256 named requirements and checks `requires-python` and
+a single numeric `.python-version` against the image. It supports ordinary
+version constraints, extras and markers. Local paths, URLs, editable installs,
+custom indexes, build scripts and source distributions are unsupported.
+David imports source from the checkout and its `src` directory. It does
+not install the project itself or reproduce Poetry, uv or Pipenv lockfiles.
+
+A separate networked resolver downloads binary wheels from PyPI. It receives
+validated requirements, version constraints and manifest digests, with no
+checkout, agent tools or database. The host caches opaque wheel archives
+up to 96 MiB under the Git-ignored `workspace/engineering/wheels/`. Cache keys
+include the manifest hashes, resolved settings and pinned image IDs. David
+checks the archive digest on reuse and installs wheels offline into
+`/build/packages` for each session. Unpinned versions stay cached until the
+inputs change or you use `--refresh-deps` with preflight or the agent.
+`--no-cache` controls verification baselines separately. When verifying an
+agent run, a changed image or Python bundle blocks the comparison.
 
 ## Engineering tools
 
@@ -343,7 +415,7 @@ simulated model responses and require no Copilot credits.
 
 ```powershell
 $python = '.\.venv\Scripts\python.exe'
-$tests = 'discovery.test_contributor_resume', 'evaluate.test_evaluate_repos', 'engineering.test_sandbox', 'engineering.test_tools', 'engineering.test_postgres', 'engineering.test_agent', 'engineering.test_verification'
+$tests = 'discovery.test_contributor_resume', 'evaluate.test_evaluate_repos', 'engineering.test_sandbox', 'engineering.test_tools', 'engineering.test_postgres', 'engineering.test_agent', 'engineering.test_verification', 'engineering.test_environment'
 & $python -B -m unittest @tests
 $env:DAVID_DOCKER_TEST = '1'
 & $python -B -m unittest @tests

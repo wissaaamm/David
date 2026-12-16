@@ -9,10 +9,11 @@ import subprocess
 import sys
 import tempfile
 from contextlib import contextmanager
+from dataclasses import asdict
 from pathlib import Path
 
-from engineering.sandbox import IMAGES, sandbox
-from engineering import dependencies
+from engineering.sandbox import IMAGES, image_ids, sandbox
+from engineering import dependencies, environment, pydeps
 from engineering.tools import AgentTools
 
 
@@ -46,20 +47,14 @@ def _snapshot(directory, commit, runtime, *, postgres=False, **limits):
 
 
 @contextmanager
-def prepared_repository(repository, commit, runtime, *, profile=None, postgres=False):
-    """Fetch and resolve once, then open independent sessions over identical inputs."""
+def checkout(repository, commit):
+    """Fetch one pinned public tree into a temporary bare repository."""
     if not re.fullmatch(r"[\w-]+/[\w.-]+", repository, re.ASCII) or (
         repository.split("/")[1] in {".", ".."}
     ):
         raise ValueError("Expected owner/repository")
     if not re.fullmatch("[0-9a-f]{40}", commit):
         raise ValueError("Expected a full Git commit SHA")
-    if runtime not in IMAGES:
-        raise ValueError("Unknown engineering runtime")
-    if profile is not None and (runtime != "php" or profile not in dependencies.PROFILES):
-        raise ValueError("Dependency profiles currently require PHP")
-    if profile == "laravel-database" and repository != "laravel/framework":
-        raise ValueError("The Laravel profile requires laravel/framework")
     for directory in (REPOSITORIES.parent, REPOSITORIES):
         directory.mkdir(exist_ok=True)
         if directory.is_symlink() or directory.resolve() != directory:
@@ -78,43 +73,91 @@ def prepared_repository(repository, commit, runtime, *, profile=None, postgres=F
         subprocess.run([*git, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules",
                         "--depth=1", f"https://github.com/{repository}.git", commit],
                        env=_git_env(), check=True, timeout=120)
-        bundle = None
-        if profile:
-            def blob(path):
-                obj = f"{commit}:{path}"
-                size = int(subprocess.check_output([*git, "cat-file", "-s", obj],
-                                                   env=_git_env(), timeout=10))
-                if size > 1024 * 1024:
-                    raise ValueError(f"{path} exceeds 1 MiB")
-                return subprocess.check_output([*git, "cat-file", "blob", obj],
-                                                env=_git_env(), timeout=10)
+        yield directory
 
-            locked = subprocess.check_output([*git, "ls-tree", commit, "--", "composer.lock"],
-                                             env=_git_env(), timeout=10)
-            source = json.loads(blob("composer.json"))
-            if profile == "laravel-database":
-                match = re.search(rb"const VERSION = '([0-9]+\.[0-9]+\.[0-9]+)';",
-                                  blob("src/Illuminate/Foundation/Application.php"))
-                if not match or not isinstance(source, dict):
-                    raise ValueError("Missing Laravel framework version")
-                source["version"] = match[1].decode()
-            lock = json.loads(blob("composer.lock")) if locked else None
-            if locked and lock is None:
-                raise ValueError("Empty Composer lock")
-            bundle = dependencies.resolve(source, lock, profile)
+
+def inspect_tree(directory, commit, repository, runtime, profile):
+    git = ["git", "-C", str(directory)]
+    with subprocess.Popen([*git, "ls-tree", "-z", commit], env=_git_env(),
+                          stdout=subprocess.PIPE) as process:
+        try:
+            listing = process.stdout.read(2 * 1024 * 1024 + 1)
+            if len(listing) > 2 * 1024 * 1024 or process.wait(timeout=10):
+                raise ValueError("Invalid or oversized root tree")
+        finally:
+            if process.poll() is None:
+                process.kill()
+    files = {line.split(b"\t", 1)[1].decode("utf-8", "replace") for line in listing.split(b"\0")
+             if line.startswith((b"100644 blob ", b"100755 blob "))}
+    selection = environment.detect(files, repository, runtime, profile)
+
+    def blob(path):
+        obj = f"{commit}:{path}"
+        size = int(subprocess.check_output([*git, "cat-file", "-s", obj],
+                                           env=_git_env(), timeout=10))
+        if size > 1024 * 1024:
+            raise ValueError(f"{path} exceeds 1 MiB")
+        return subprocess.check_output([*git, "cat-file", "blob", obj], env=_git_env(), timeout=10)
+
+    return selection, blob
+
+
+def _composer(selection, blob):
+    source = json.loads(blob("composer.json"))
+    if selection.profile == "laravel-database":
+        match = re.search(rb"const VERSION = '([0-9]+\.[0-9]+\.[0-9]+)';",
+                          blob("src/Illuminate/Foundation/Application.php"))
+        if not match or not isinstance(source, dict):
+            raise ValueError("Missing Laravel framework version")
+        source["version"] = match[1].decode()
+    lock = None
+    if "composer.lock" in selection.manifests:
+        lock = json.loads(blob("composer.lock"))
+        if lock is None:
+            raise ValueError("Empty Composer lock")
+    return dependencies.resolve(source, lock, selection.profile)
+
+
+@contextmanager
+def prepared_repository(repository, commit, runtime="auto", *, profile="auto", postgres=False,
+                        details=None, refresh=False):
+    """Fetch and resolve once, then open independent sessions over identical inputs."""
+    environment.validate(repository, runtime, profile)
+    if details is None:
+        details = {}
+    with checkout(repository, commit) as directory:
+        selection, blob = inspect_tree(directory, commit, repository, runtime, profile)
+        runtime, profile = selection.runtime, selection.profile
+        details.update(asdict(selection))
+        images = image_ids(runtime, postgres)
+        details["images"] = images
+        bundle = None
+        if profile == "pip":
+            spec = pydeps.manifest(set(selection.manifests), blob)
+            details["requirements"] = len(spec["requirements"])
+            bundle, details["wheel_cache"] = pydeps.resolve(spec, images, refresh=refresh)
+        elif profile:
+            bundle = _composer(selection, blob)
+        digest = hashlib.sha256(bundle).hexdigest() if bundle is not None else None
+        details["dependencies_sha256"] = digest
 
         @contextmanager
         def fresh(**limits):
-            with _snapshot(directory, commit, runtime, postgres=postgres, **limits) as session:
-                if bundle is not None:
+            with _snapshot(directory, commit, runtime, postgres=postgres, images=images,
+                           **limits) as session:
+                if profile == "pip":
+                    pydeps.install(session, spec, bundle)
+                elif bundle is not None:
                     dependencies.install(session, bundle)
                 yield session
 
-        yield fresh, hashlib.sha256(bundle).hexdigest() if bundle is not None else None
+        yield fresh, digest
 
 
 @contextmanager
 def repository_session(repository, commit, runtime, *, profile=None, postgres=False):
+    if runtime == "auto" and profile is None:
+        profile = "auto"
     with prepared_repository(repository, commit, runtime, profile=profile, postgres=postgres) as prepared:
         fresh, _ = prepared
         with fresh() as session:
@@ -122,18 +165,26 @@ def repository_session(repository, commit, runtime, *, profile=None, postgres=Fa
 
 
 @contextmanager
-def agent_session(repository, commit, runtime, *, profile=None, postgres=False):
+def agent_session(repository, commit, runtime="auto", *, profile="auto", postgres=False,
+                  details=None, refresh=False, targeted=None):
     """Expose only AgentTools.call to the model, keeping setup and export trusted."""
-    with repository_session(repository, commit, runtime, profile=profile, postgres=postgres) as session:
-        yield AgentTools(session)
+    from engineering.preflight import check
+    if details is None:
+        details = {}
+    with prepared_repository(repository, commit, runtime, profile=profile, postgres=postgres,
+                             details=details, refresh=refresh) as (fresh, _):
+        with fresh() as probe:
+            check(probe, details, postgres=postgres, targeted=targeted)
+        with fresh() as session:
+            yield AgentTools(session)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--deps", choices=dependencies.PROFILES)
+    parser.add_argument("--deps", choices=environment.PROFILES)
     parser.add_argument("--postgres", action="store_true", help="Attach a private PostgreSQL database")
     parser.add_argument("--patch-out", type=Path, help="Save a text patch to a new host file")
-    parser.add_argument("runtime", choices=IMAGES)
+    parser.add_argument("runtime", choices=["auto", *IMAGES])
     parser.add_argument("repository")
     parser.add_argument("commit")
     parser.add_argument("command", nargs=argparse.REMAINDER)

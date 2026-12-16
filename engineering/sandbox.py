@@ -58,6 +58,12 @@ class Session:
         self._deadline = deadline
         self._seconds = seconds
         self._closed = False
+        self._exec_options = ()
+
+    def _python_packages(self):
+        """Activate the controller's offline installation for subsequent commands."""
+        self._exec_options = ("--env", "PYTHONPATH=/build/packages:/workspace/src:/workspace",
+                              "--env", "PATH=/usr/local/bin:/usr/bin:/bin:/build/packages/bin")
 
     def _close(self):
         if not self._closed:
@@ -83,7 +89,7 @@ class Session:
             self._close()
             raise TimeoutError("Sandbox expired")
         args = [*self._docker, "exec", "--interactive", "--user", IDENTITY,
-                "--workdir", WORKDIR, self._name, *argv]
+                "--workdir", WORKDIR, *self._exec_options, self._name, *argv]
         output = bytearray()
 
         # Drain even after truncation so verbose tests cannot fill the host's memory.

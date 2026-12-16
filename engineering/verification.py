@@ -169,7 +169,7 @@ def compare(before, after):
     return changes
 
 
-def _run(session, argv, timeout, record, *, quality=False):
+def run_check(session, argv, timeout, record, *, quality=False):
     path = f"/tmp/david-{uuid.uuid4().hex}.xml"
     command = [arg.replace("{junit}", path) for arg in argv]
     start = time.monotonic()
@@ -253,7 +253,7 @@ def verify(fresh, patch, plan, environment, *, cache=None):
                     changes = patch if quality or name == "full" else source
                 with fresh(seconds=300 + budget) as session:
                     apply_patch(session, changes)
-                    messages = _run(session, argv, remaining, record, quality=quality)
+                    messages = run_check(session, argv, remaining, record, quality=quality)
                 remaining -= record["seconds"]
                 if baseline and cache is not None:
                     cache[key] = record

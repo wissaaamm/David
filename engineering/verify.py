@@ -5,11 +5,10 @@ import json
 import sqlite3
 import subprocess
 from contextlib import closing, contextmanager
-from functools import partial
 from pathlib import Path
 from tempfile import mkdtemp
 
-from engineering import dependencies, runner, sandbox
+from engineering import environment as detection, runner, sandbox
 from engineering.verification import InvalidPatch, Plan, split_patch, verify
 
 
@@ -51,7 +50,7 @@ def load_plan(path):
         raise ValueError(f"Invalid verification plan: {error}") from error
 
 
-def repository(args, plan, path, directory):
+def repository(args, plan, path, directory, *, expected=None):
     """Run independently of the agent's workspace, model, summary and commands."""
     environment = dict(repository=args.repo, commit=args.commit, runtime=args.runtime,
                        profile=args.deps, postgres=args.postgres)
@@ -60,10 +59,17 @@ def repository(args, plan, path, directory):
             patch = stream.read(sandbox.MAX_OUTPUT + 1)
         split_patch(patch, plan)
         with verification_slot(use_cache=not args.no_cache) as cache:
-            images = sandbox.image_ids(args.runtime, args.postgres)
-            with runner.prepared_repository(**environment) as (fresh, digest):
-                identity = dict(environment, images=images, dependencies_sha256=digest)
-                report = verify(partial(fresh, images=images), patch, plan, identity, cache=cache)
+            details = {}
+            with runner.prepared_repository(**environment, details=details) as (fresh, digest):
+                identity = dict(environment, runtime=details["runtime"], profile=details["profile"],
+                                images=details["images"], dependencies_sha256=digest)
+                if expected is not None:
+                    for key in ("runtime", "profile", "images"):
+                        if identity[key] != expected[key]:
+                            raise RuntimeError(f"Environment changed since preflight: {key}")
+                    if identity["profile"] == "pip" and digest != expected["dependencies_sha256"]:
+                        raise RuntimeError("Python wheels changed since preflight")
+                report = verify(fresh, patch, plan, identity, cache=cache)
     except InvalidPatch as error:
         report = dict(status="REJECTED", verified=False, environment=environment,
                       reason=str(error), stages=[])
@@ -81,8 +87,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", required=True)
     parser.add_argument("--commit", required=True)
-    parser.add_argument("--runtime", choices=sandbox.IMAGES, required=True)
-    parser.add_argument("--deps", choices=dependencies.PROFILES)
+    parser.add_argument("--runtime", choices=["auto", *sandbox.IMAGES], default="auto")
+    parser.add_argument("--deps", choices=detection.PROFILES, default="auto")
     parser.add_argument("--postgres", action="store_true")
     parser.add_argument("--patch", type=Path, required=True)
     parser.add_argument("--plan", type=Path, required=True)
