@@ -176,6 +176,100 @@ token counts, tool-call count and model summary. David captures the full
 incomplete run can leave a partial patch. Review all patches as untrusted.
 The model's summary and the presence of a diff do not establish test success.
 
+## Independent verification
+
+Use a trusted local JSON plan for each assigned bug. Python runs commands
+as argument vectors in disposable offline containers. Never accept a test
+plan from a checkout, patch or model. The verifier makes no model requests.
+This example uses pytest on the pagination project. Replace the file names,
+failure fragment and commands with those for the pinned project.
+
+```json
+{
+  "sources": ["pagination.py"],
+  "test": "test_regression.py",
+  "expected_failure": "assert 3 == 2",
+  "regression": ["python", "-m", "pytest", "-q", "test_regression.py", "--junitxml={junit}"],
+  "targeted": ["python", "-m", "pytest", "-q", "test_pagination.py::test_partial_page", "--junitxml={junit}"],
+  "module": ["python", "-m", "pytest", "-q", "test_pagination.py", "--junitxml={junit}"],
+  "full": ["python", "-m", "pytest", "-q", "--junitxml={junit}"],
+  "quality": {"syntax": ["python", "-m", "py_compile", "pagination.py", "test_pagination.py"]},
+  "budgets": {"regression": 30, "targeted": 120, "module": 300, "full": 900, "quality": 120}
+}
+```
+
+Add `--verify-plan .\plan.json` to an engineering task to verify its saved
+patch after the model session closes. Alternatively, use a previously
+exported patch without starting a model. Supply the same repository, full
+commit SHA, runtime, dependency profile and database option as the task.
+
+```powershell
+& $python -B -m engineering.verify --repo $repo --commit $sha --runtime python `
+    --plan .\plan.json --patch "$run\changes.patch"
+```
+
+Use exact paths to existing implementation files in `sources`. David accepts
+only edits to these files and one new regression file. It rejects edits to
+existing tests, additions outside the plan, deletions and mode changes. Use
+a focused regression command that names the new file. Each suite command
+must include one `{junit}` placeholder for an in-container JUnit XML file.
+PHPUnit can use `"--log-junit", "{junit}"`. The runtime needs either Git or
+patch, and the requested test and quality tools. Missing dependencies,
+ambiguous test identities, invalid reports and timeouts cannot earn a pass.
+
+| Stage | Default maximum command time | Comparison |
+| --- | ---: | --- |
+| Regression | 30 s | New test alone must fail for the specified reason. The same tests must pass after applying the patch. |
+| Targeted | 120 s | Existing tests closest to the change, with and without the implementation fix |
+| Module | 300 s | Existing component tests, with and without the implementation fix |
+| Full | 900 s | Original checkout versus the complete patch including the new test |
+| Quality | 120 s per command | Project-specific lint, formatting checks or static analysis by exit code |
+
+Each budget covers the two commands together, excluding setup and cleanup.
+The optional `budgets` object can lower these limits. Only verifier sessions
+get additional time for setup. Targeted, module and quality checks are
+optional. Select the full command that actually covers the project. David
+cannot infer repository CI coverage from a command name.
+
+David compares class and test names including parameter identifiers. It
+stops on new failures, errors, skips or missing tests and records unchanged
+failures separately. A missing full suite or an interrupted later stage
+leaves partial coverage. Only `VERIFIED` returns exit code zero. Inspect
+`verification.json` for individual outcomes, commands, time spent, omitted
+stages and bounded failure excerpts. The agent's own `result.json` remains
+separate. Reports and test output are untrusted evidence for review.
+
+One verifier runs at a time per workspace. Git fetch and Composer resolution
+run once per verification. Every command gets a fresh snapshot, and a fresh
+database when enabled. The SQLite cache under `workspace/engineering/` stores
+only completed original suite and quality results. Keys include repository,
+commit, exact command, image IDs, database option, profile and dependency
+archive digest. Regression and patched results always run again. Use
+`--no-cache` to bypass cache reads and writes, for example on a flaky suite.
+
+### Small Python benchmark
+
+Run one live Hydrogen Low attempt on a deliberately broken paginator. This
+uses Antigravity quota and the local Python Docker image. It does not fetch
+a repository or publish anything.
+
+```powershell
+.\.venv\Scripts\python.exe -B -m engineering.benchmark_python
+```
+
+The command prints a new directory under `workspace/engineering/`. The
+model's actions, test output and usage are in `result.json`. Its status
+describes the attempt before verification. See `verification.json` for the
+independent verdict. This fixture uses the same staged verifier with five
+existing tests, one new regression and 42 independent boundary checks.
+
+Replay the saved patch without model usage by setting `$run` to the directory
+printed above. Replay writes the verification report to standard output.
+
+```powershell
+.\.venv\Scripts\python.exe -B -m engineering.benchmark_python --verify "$run\changes.patch"
+```
+
 ## PHP dependency preparation
 
 ```powershell
@@ -249,7 +343,7 @@ simulated model responses and require no Copilot credits.
 
 ```powershell
 $python = '.\.venv\Scripts\python.exe'
-$tests = 'discovery.test_contributor_resume', 'evaluate.test_evaluate_repos', 'engineering.test_sandbox', 'engineering.test_tools', 'engineering.test_postgres', 'engineering.test_agent'
+$tests = 'discovery.test_contributor_resume', 'evaluate.test_evaluate_repos', 'engineering.test_sandbox', 'engineering.test_tools', 'engineering.test_postgres', 'engineering.test_agent', 'engineering.test_verification'
 & $python -B -m unittest @tests
 $env:DAVID_DOCKER_TEST = '1'
 & $python -B -m unittest @tests

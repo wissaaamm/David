@@ -33,7 +33,7 @@ exit 1
 
 
 @contextmanager
-def database(docker, name):
+def database(docker, name, *, seconds=SESSION_SECONDS, image=IMAGE):
     """Yield Docker client options after the test role can query its database."""
     server = name + "-pg"
     volume = name + "-socket"
@@ -53,7 +53,7 @@ def database(docker, name):
         run(*_policy(server), "--mount", mount,
             "--tmpfs", "/tmp:rw,nosuid,nodev,uid=10001,gid=10001,mode=0700,size=64m",
             "--tmpfs", "/var/lib/postgresql/data:rw,nosuid,nodev,uid=10001,gid=10001,mode=0700,size=512m",
-            IMAGE, "timeout", "-k", "5", str(SESSION_SECONDS + 60), "sh", "-ec", START)
+            image, "timeout", "-k", "5", str(seconds + 60), "sh", "-ec", START)
         run("exec", "--user", IDENTITY, server, "sh", "-ec", READY)
         options = ["--mount", mount + ",readonly"]
         for pair in ("DB_CONNECTION=pgsql", "DB_HOST=" + SOCKET, "DB_PORT=5432",

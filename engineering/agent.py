@@ -77,6 +77,7 @@ async def execute(provider: Provider, args, requested, runs=RUNS, *, effort=None
     finally:
         (directory / "result.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(report["status"])
+    return directory
 
 
 async def main(argv=None):
@@ -93,10 +94,20 @@ async def main(argv=None):
     parser.add_argument("--runtime", choices=IMAGES)
     parser.add_argument("--deps", choices=dependencies.PROFILES)
     parser.add_argument("--postgres", action="store_true")
+    parser.add_argument("--verify-plan", type=Path, help="Trusted local JSON test plan for independent replay")
+    parser.add_argument("--no-cache", action="store_true", help="Bypass baseline reuse with --verify-plan")
     args = parser.parse_args(argv)
     if args.task is not None and not all((args.task.strip(), args.repo, args.commit, args.runtime)):
         parser.error("A task requires --repo, --commit, --runtime and nonempty --task")
+    if args.verify_plan and not args.task or args.no_cache and not args.verify_plan:
+        parser.error("--verify-plan requires a task and --no-cache requires --verify-plan")
     try:
+        if args.verify_plan:
+            from engineering import verify
+            plan = verify.load_plan(args.verify_plan)
+            args.task += (f"\nCreate the regression in a new file {plan.test}. "
+                          f"Only edit these implementation files: {', '.join(plan.sources)}. "
+                          "Leave existing tests and test configuration unchanged.")
         args.provider, requested, effort = settings(args)
         if not args.list_models and not requested:
             parser.error("Choose a model with --model or engineering.local.toml")
@@ -109,7 +120,9 @@ async def main(argv=None):
             raise RuntimeError("Install engineering/requirements.txt in the active Python environment.") from error
 
         async with connect() as provider:
-            await execute(provider, args, requested, effort=effort)
+            directory = await execute(provider, args, requested, effort=effort)
+        if args.verify_plan and not verify.repository(args, plan, directory / "changes.patch", directory):
+            raise SystemExit(1)
     except (ImportError, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         parser.exit(1, f"Engineering failed: {error or type(error).__name__}\n")
 

@@ -1,6 +1,7 @@
 """Disposable Docker sessions. Only the controller chooses the snapshot and runtime."""
 
 import os
+import re
 import subprocess
 import tempfile
 import threading
@@ -35,12 +36,12 @@ def _policy(name):
     ]
 
 
-def _launch(name, image, *, options=()):
+def _launch(name, image, *, options=(), seconds=SESSION_SECONDS):
     args = [*_policy(name), "--workdir", WORKDIR]
     for path, size in [(WORKDIR, "1g"), ("/tmp", "256m"), ("/home/agent", "128m"),
                        ("/build", "512m")]:
         args.extend(["--tmpfs", f"{path}:rw,nosuid,nodev,uid=10001,gid=10001,mode=0700,size={size}"])
-    return [*args, *options, image, "/bin/sleep", str(SESSION_SECONDS)]
+    return [*args, *options, image, "/bin/sleep", str(seconds)]
 
 
 @dataclass(frozen=True)
@@ -51,10 +52,11 @@ class Result:
 
 
 class Session:
-    def __init__(self, docker, name, deadline):
+    def __init__(self, docker, name, deadline, seconds=SESSION_SECONDS):
         self._docker = docker
         self._name = name
         self._deadline = deadline
+        self._seconds = seconds
         self._closed = False
 
     def _close(self):
@@ -74,7 +76,7 @@ class Session:
             isinstance(arg, str) and "\0" not in arg for arg in argv
         ) or not argv[0]:
             raise ValueError("Expected a nonempty command argument vector")
-        if not 0 < timeout <= SESSION_SECONDS:
+        if not 0 < timeout <= self._seconds:
             raise ValueError("Invalid command timeout")
         remaining = self._deadline - time.monotonic()
         if remaining <= 0:
@@ -116,22 +118,44 @@ class Session:
 
 
 @contextmanager
-def _container(runtime, *, resolver=False, postgres=False):
+def _docker():
+    # Ignore user Docker contexts and automatic proxy/credential injection.
+    host = "npipe:////./pipe/docker_engine" if os.name == "nt" else "unix:///var/run/docker.sock"
+    with tempfile.TemporaryDirectory(prefix="david-docker-") as config:
+        yield ["docker", "--config", config, "--host", host]
+
+
+def image_ids(runtime, postgres=False):
+    """Pin local image contents for all fresh sessions of a verification run."""
+    from engineering.postgres import IMAGE
+    tags = [IMAGES[runtime]] + ([IMAGE] if postgres else [])
+    with _docker() as docker:
+        ids = subprocess.check_output(
+            [*docker, "image", "inspect", "--format", "{{.Id}}", *tags],
+            timeout=20, text=True).splitlines()
+    if len(ids) != len(tags) or not all(re.fullmatch("sha256:[0-9a-f]{64}", s) for s in ids):
+        raise RuntimeError("Could not pin local Docker images")
+    return dict(zip(tags, ids))
+
+
+@contextmanager
+def _container(runtime, *, resolver=False, postgres=False, seconds=SESSION_SECONDS, images=None):
     if runtime not in IMAGES:
         raise ValueError("Unknown engineering runtime")
     if postgres and resolver:
         raise ValueError("The dependency resolver cannot use PostgreSQL")
+    if type(seconds) is not int or not SESSION_SECONDS <= seconds <= 1200:
+        raise ValueError("Invalid sandbox lifetime")
     name = "david-" + uuid.uuid4().hex
-    # Ignore user Docker contexts and automatic proxy/credential injection.
-    host = "npipe:////./pipe/docker_engine" if os.name == "nt" else "unix:///var/run/docker.sock"
-    with tempfile.TemporaryDirectory(prefix="david-docker-") as config, ExitStack() as stack:
-        docker = ["docker", "--config", config, "--host", host]
+    with _docker() as docker, ExitStack() as stack:
         options = ()
         if postgres:
-            from engineering.postgres import database
-            options = stack.enter_context(database(docker, name))
-        launch = _launch(name, IMAGES[runtime], options=options)
-        session = Session(docker, name, time.monotonic() + SESSION_SECONDS)
+            from engineering.postgres import IMAGE, database
+            options = stack.enter_context(database(docker, name, seconds=seconds,
+                                                    image=images[IMAGE] if images else IMAGE))
+        image = IMAGES[runtime]
+        launch = _launch(name, images[image] if images else image, options=options, seconds=seconds)
+        session = Session(docker, name, time.monotonic() + seconds, seconds)
         try:
             if resolver:
                 # Private to dependency preparation. Never load a checkout in this container.
@@ -144,9 +168,9 @@ def _container(runtime, *, resolver=False, postgres=False):
 
 
 @contextmanager
-def sandbox(runtime, archive, *, postgres=False):
+def sandbox(runtime, archive, *, postgres=False, seconds=SESSION_SECONDS, images=None):
     """Load a trusted controller's Git tar stream into a fresh, unmounted workspace."""
-    with _container(runtime, postgres=postgres) as session:
+    with _container(runtime, postgres=postgres, seconds=seconds, images=images) as session:
         result = session._execute(
             ["/bin/tar", "--extract", "--no-same-owner", "--no-same-permissions", "-f", "-"],
             120, archive,

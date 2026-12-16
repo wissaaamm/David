@@ -1,6 +1,7 @@
 """Run a command against a pinned public GitHub commit in a disposable sandbox."""
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -30,12 +31,12 @@ def _git_env():
 
 
 @contextmanager
-def _snapshot(directory, commit, runtime, *, postgres=False):
+def _snapshot(directory, commit, runtime, *, postgres=False, **limits):
     # Never check out repository-controlled files or extract the archive on the host.
     command = ["git", "-C", str(directory), "archive", "--format=tar", commit]
     with subprocess.Popen(command, env=_git_env(), stdout=subprocess.PIPE) as git:
         try:
-            with sandbox(runtime, git.stdout, postgres=postgres) as session:
+            with sandbox(runtime, git.stdout, postgres=postgres, **limits) as session:
                 if git.wait(timeout=15):
                     raise RuntimeError("Git archive failed")
                 yield session
@@ -45,7 +46,8 @@ def _snapshot(directory, commit, runtime, *, postgres=False):
 
 
 @contextmanager
-def repository_session(repository, commit, runtime, *, profile=None, postgres=False):
+def prepared_repository(repository, commit, runtime, *, profile=None, postgres=False):
+    """Fetch and resolve once, then open independent sessions over identical inputs."""
     if not re.fullmatch(r"[\w-]+/[\w.-]+", repository, re.ASCII) or (
         repository.split("/")[1] in {".", ".."}
     ):
@@ -76,6 +78,7 @@ def repository_session(repository, commit, runtime, *, profile=None, postgres=Fa
         subprocess.run([*git, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules",
                         "--depth=1", f"https://github.com/{repository}.git", commit],
                        env=_git_env(), check=True, timeout=120)
+        bundle = None
         if profile:
             def blob(path):
                 obj = f"{commit}:{path}"
@@ -99,9 +102,22 @@ def repository_session(repository, commit, runtime, *, profile=None, postgres=Fa
             if locked and lock is None:
                 raise ValueError("Empty Composer lock")
             bundle = dependencies.resolve(source, lock, profile)
-        with _snapshot(directory, commit, runtime, postgres=postgres) as session:
-            if profile:
-                dependencies.install(session, bundle)
+
+        @contextmanager
+        def fresh(**limits):
+            with _snapshot(directory, commit, runtime, postgres=postgres, **limits) as session:
+                if bundle is not None:
+                    dependencies.install(session, bundle)
+                yield session
+
+        yield fresh, hashlib.sha256(bundle).hexdigest() if bundle is not None else None
+
+
+@contextmanager
+def repository_session(repository, commit, runtime, *, profile=None, postgres=False):
+    with prepared_repository(repository, commit, runtime, profile=profile, postgres=postgres) as prepared:
+        fresh, _ = prepared
+        with fresh() as session:
             yield session
 
 

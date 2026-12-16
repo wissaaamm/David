@@ -15,6 +15,38 @@ from engineering import agent
 from engineering.providers import Model, ModelResult, select_model
 
 
+class PythonBenchmarkTests(unittest.TestCase):
+    def test_missing_regression_rejected_before_docker(self):
+        from engineering import benchmark_python
+
+        with patch.object(benchmark_python, "fixture") as fixture:
+            with self.assertRaisesRegex(ValueError, "regression"):
+                benchmark_python.verify(b"diff --git a/pagination.py b/pagination.py\n"
+                                        b"--- a/pagination.py\n+++ b/pagination.py\n"
+                                        b"@@ -1 +1 @@\n-old\n+new\n", {})
+            fixture.assert_not_called()
+
+    @unittest.skipUnless(os.getenv("DAVID_DOCKER_TEST") == "1", "requires local Docker")
+    def test_replay_rejects_fix_specific_to_example(self):
+        from engineering import benchmark_python
+        from engineering.tools import AgentTools
+
+        with benchmark_python.fixture() as session:
+            tools = AgentTools(session)
+            source = tools.read_file("pagination.py")
+            tools.edit_file("pagination.py", source.replace(
+                "return total // page_size + 1",
+                "return 2 if total == 20 else total // page_size + 1"))
+            tools.edit_file("test_regression.py", "from pagination import page_count\n"
+                            "def test_full():\n    assert page_count(20, 10) == 2\n")
+            diff = tools.get_diff().encode()
+        evidence = {}
+        with self.assertRaisesRegex(RuntimeError, "boundary_checks"):
+            benchmark_python.verify(diff, evidence)
+        self.assertIn("assert 3 == 2", evidence["stages"][0]["before"]["excerpt"])
+        self.assertEqual(evidence["stages"][-1]["after"]["returncode"], 1)
+
+
 class AgentTests(unittest.IsolatedAsyncioTestCase):
     def test_agy_settings(self):
         with tempfile.TemporaryDirectory() as directory:
