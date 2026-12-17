@@ -229,11 +229,12 @@ def write_report(state, path):
     return len(candidates), ready
 
 
-def run_batch(state, repos, size, github, codex, clone_root, report_path, repo_file=None):
+def run_batch(state, repos, size, github, codex, clone_root, report_path, repo_file=None, *, only=None):
     if repo_file is None:
         batch = next_repos(state, repos, size)
     else:
-        batch = [repo for repo, (_, done) in read_repo_flags(repo_file).items() if not done][:size]
+        batch = [repo for repo, (_, done) in read_repo_flags(repo_file).items()
+                 if not done and (only is None or repo == only)][:size]
     logging.info("Screening %d repositories.", len(batch))
     evaluated = failures = 0
     counts = None

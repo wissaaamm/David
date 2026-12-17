@@ -15,6 +15,10 @@ keeping model usage and review effort low.
   independent verification, review and bounded repairs. The orchestrator
   stops at a local patch for human inspection. Preview the queue offline
   with `py -B -m david run --dry-run` and inspect jobs with `py -B -m david status`.
+- `python -m david ui` serves the loopback dashboard. Its worker shares the
+  `--target-patches N` engine with the CLI. A live target run can grow the local
+  contributor list, update the queue, regenerate the candidate report and use
+  provider quota. Keep the run ledger and defaults in ignored local storage.
 - The [python-slugify case](README.md#one-real-bug-two-attempts) demonstrated
   the orchestrator. The next milestone is pre-publication checks and PR drafts.
 - This roadmap gives context for the user's current request. It does not
@@ -107,6 +111,16 @@ $python = '.\.venv\Scripts\python.exe'
 & $python -B -m unittest
 $env:DAVID_DOCKER_TEST = '1'
 & $python -B -m unittest
+```
+
+For the optional browser test, install Playwright in the virtual environment
+and use an installed Chrome browser. The test exercises an isolated workspace
+on a temporary loopback port with mock integrations.
+
+```powershell
+& $python -m pip install playwright
+$env:DAVID_BROWSER_TEST = '1'
+& $python -B -m unittest tests.test_browser
 ```
 
 The separate Laravel baseline downloads public source and Composer packages.

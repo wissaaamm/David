@@ -161,6 +161,8 @@ async def run(provider, task, plan, fresh, directory, report, *, repairs, use_ca
             request = prompt(task, plan, previous, number - 1, findings, seeded=seed is not None)
             patch = await _proposal(provider, request, fresh, patch, work, result, journal, identity, plan)
             digest = result["patch_sha256"]
+            if journal:
+                journal.event("testing", f"Attempt {number}")
             verdict = _check(fresh, patch, digest, plan, identity, seen, locked_test, use_cache)
             print(f"Attempt {number}: {verdict['status']} — {verdict['reason']}", flush=True)
             if reviewer and verdict["verified"]:

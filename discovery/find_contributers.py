@@ -39,6 +39,7 @@ def outside_author(pr):
     if (
         author.get("type") == "User"
         and GITHUB_LOGIN.fullmatch(login)
+        and not login.lower().endswith("-bot")
         and pr.get("author_association") in OUTSIDE_ASSOCIATIONS
         and not (pr.get("repository") or {}).get("private")
     ):
@@ -47,31 +48,42 @@ def outside_author(pr):
 
 
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS seed_scans (
-    days INTEGER, repo TEXT, authors TEXT NOT NULL, PRIMARY KEY (days, repo)
+CREATE TABLE IF NOT EXISTS scans (
+    day TEXT, days INTEGER, repo TEXT, authors TEXT NOT NULL, PRIMARY KEY (day, days, repo)
 );
-CREATE TABLE IF NOT EXISTS author_checks (
-    days INTEGER, minimum INTEGER, login TEXT, qualified INTEGER NOT NULL,
-    PRIMARY KEY (days, minimum, login)
+CREATE TABLE IF NOT EXISTS checks (
+    day TEXT, days INTEGER, login TEXT, repos INTEGER, merges INTEGER,
+    PRIMARY KEY (day, days, login)
 );
 """
 
 
 def open_state(path, dry_run):
-    if dry_run and path.is_file():
-        return sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
     connection = sqlite3.connect(":memory:" if dry_run else path)
+    if dry_run and path.is_file():
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as source:
+            source.backup(connection)
     connection.executescript(SCHEMA)
     return connection
 
 
 def find_contributors(get_github, repo_file, existing, today, recent_days, min_repos, max_candidates,
-                      state, max_seed_repos=None, dry_run=False):
+                      state, max_seed_repos=None, dry_run=False, min_merges=10, priority=()):
     start = today - timedelta(days=recent_days - 1)
     repos = read_repo_flags(repo_file)
-    saved = dict(state.execute("SELECT repo, authors FROM seed_scans WHERE days = ?", (recent_days,)))
-    unscanned = [repo for repo, (checked, _) in repos.items() if not checked][:max_seed_repos]
-    logging.info("Scanning %d seed repositories with contributors_checked=no.", len(unscanned))
+    window = (today.isoformat(), recent_days)
+    saved = dict(state.execute("SELECT repo, authors FROM scans WHERE day=? AND days=?", window))
+    # Undated scans from older installations must be refreshed before qualification.
+    legacy = set()
+    if state.execute("SELECT 1 FROM sqlite_master WHERE name='seed_scans'").fetchone():
+        legacy = {r[0] for r in state.execute("SELECT repo FROM seed_scans WHERE days=?", (recent_days,))}
+    stale = {r[0] for r in state.execute("SELECT DISTINCT repo FROM scans")} - saved.keys()
+    unscanned = [repo for repo, (checked, _) in repos.items() if not checked or repo.lower() in legacy]
+    unscanned.sort(key=lambda name: name.lower() not in priority)
+    queued = set(unscanned)
+    unscanned.extend(r for r in repos if r.lower() in stale and r not in queued)
+    unscanned = unscanned[:max_seed_repos]
+    logging.info("Scanning %d seed repositories.", len(unscanned))
     for offset in range(0, len(unscanned), REPOSITORIES_PER_SEARCH):
         batch = unscanned[offset:offset + REPOSITORIES_PER_SEARCH]
         authors = {repo.lower(): defaultdict(set) for repo in batch}
@@ -88,8 +100,11 @@ def find_contributors(get_github, repo_file, existing, today, recent_days, min_r
         }
         if not dry_run:
             with state:
-                state.executemany("INSERT OR REPLACE INTO seed_scans VALUES (?, ?, ?)",
-                                  ((recent_days, repo, entry) for repo, entry in completed.items()))
+                state.executemany("INSERT OR REPLACE INTO scans VALUES (?, ?, ?, ?)",
+                                  ((*window, repo, entry) for repo, entry in completed.items()))
+                if legacy:
+                    state.executemany("DELETE FROM seed_scans WHERE days=? AND repo=?",
+                                      ((recent_days, repo) for repo in completed))
             mark_repos(repo_file, batch, contributors_checked=True)
         saved.update(completed)
 
@@ -101,8 +116,8 @@ def find_contributors(get_github, repo_file, existing, today, recent_days, min_r
                 seed_repos[login] += 1
                 seed_merges[login] += merges
 
-    checks = dict(state.execute("SELECT login, qualified FROM author_checks WHERE days = ? AND minimum = ?",
-                                (recent_days, min_repos)))
+    checks = {login: count >= min_repos and merges >= min_merges for login, count, merges in
+              state.execute("SELECT login, repos, merges FROM checks WHERE day=? AND days=?", window)}
     qualifying = [login for login in seed_repos if checks.get(login)]
     candidates = sorted(
         (login for login in seed_repos if login not in checks),
@@ -113,14 +128,16 @@ def find_contributors(get_github, repo_file, existing, today, recent_days, min_r
         if index == 1 or index % 10 == 0:
             logging.info("Checking contributor %d of %d.", index, len(selected))
         contributed_to = set()
+        merged = set()
         for pr in get_github().search_prs(f"author:{login} is:merged", "merged", start, today):
             if (outside_author(pr) or "").lower() == login and pr["repository_url"].startswith(REPO_PREFIX):
                 contributed_to.add(pr["repository_url"].removeprefix(REPO_PREFIX).lower())
-        qualified = len(contributed_to) >= min_repos
+                merged.add(pr["id"])
+        qualified = len(contributed_to) >= min_repos and len(merged) >= min_merges
         if not dry_run:
             with state:
-                state.execute("INSERT INTO author_checks VALUES (?, ?, ?, ?)",
-                              (recent_days, min_repos, login, qualified))
+                state.execute("INSERT OR REPLACE INTO checks VALUES (?, ?, ?, ?, ?)",
+                              (*window, login, len(contributed_to), len(merged)))
         if qualified:
             qualifying.append(login)
     return qualifying, len(selected), len(candidates)
@@ -130,7 +147,7 @@ def append_contributors(path, usernames):
     if not usernames:
         return []
     with exclusive_update(path):
-        original = path.read_bytes()
+        original = path.read_bytes() if path.exists() else b""
         content = original.decode("utf-8-sig")
         existing = parse_contributors(content, path)
         additions = []
@@ -158,6 +175,7 @@ def append_contributors(path, usernames):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--recent-days", type=positive_int, default=90)
+    parser.add_argument("--min-merges", type=positive_int, default=10)
     parser.add_argument("--min-repos", type=positive_int, default=5)
     parser.add_argument("--max-candidates", type=positive_int, default=100)
     parser.add_argument("--max-seed-repos", type=positive_int, help="Limit new repository scans in this run")
@@ -177,13 +195,9 @@ def main(argv=None):
             qualifying, checked, found = find_contributors(
                 cache(lambda: github_client(require_auth=True)), repo_file, existing, datetime.now(timezone.utc).date(),
                 args.recent_days, args.min_repos, args.max_candidates,
-                state, args.max_seed_repos, args.dry_run,
+                state, args.max_seed_repos, args.dry_run, args.min_merges,
             )
             names = qualifying if args.dry_run else append_contributors(seed_file, qualifying)
-            if not args.dry_run and checked == found:
-                with state:
-                    state.execute("DELETE FROM seed_scans WHERE days = ?", (args.recent_days,))
-                    state.execute("DELETE FROM author_checks WHERE days = ?", (args.recent_days,))
     except KeyboardInterrupt:
         print("Contributor discovery canceled.", file=sys.stderr)
         return 130

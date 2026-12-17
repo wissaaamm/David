@@ -109,7 +109,23 @@ $python = '.\.venv\Scripts\python.exe'
 
 The tests use simulated model responses. Queue preview and status work offline. A fresh clone has no local evaluations or saved jobs.
 
-### Try one live assignment
+### Open the dashboard
+
+```powershell
+& $python -B -m david ui
+```
+
+With the virtual environment active, use `python -m david ui`. David opens [the local dashboard](http://127.0.0.1:8765). Add `--no-browser` to launch the server without opening a tab. Keep the terminal open while David works. You can close the browser and reconnect at any time.
+
+1. Follow the [live setup](#live-setup) below. On **Overview**, select **New run** or use the form shown on first launch. Enter the number of verified, AI-approved local patches you want.
+2. Choose the evaluator, engineer and reviewer. For Hydrogen Low, select **Antigravity**, **Gemini 4 Hydrogen** and **Low**. Use **Settings** to save defaults.
+3. Review the suggested budget. Each requested patch adds 3 engineering attempts, 12 model sessions, 200,000 reported tokens and 10 repository evaluations. **Advanced settings** lets you edit the totals, runtime, discovery rules and repair limit.
+4. **Preview run** checks logins, account models, Docker images and the local queue without sending an engineering prompt. **Start run** confirms live use of GitHub and model quotas. A run can finish below target when it exhausts a limit or the queue.
+5. Follow progress on **Overview**, inspect repository decisions in **Discovery**, and revisit configurations and outcomes in **Runs**. **Patches** shows the diff, before-and-after test counts and review findings for each available attempt.
+
+**Pause** finishes the active issue. **Stop** prevents further work at the next safe checkpoint. Resume paused or interrupted runs from **Runs** with the same limits and cumulative usage. An unconfirmed provider call requires inspection before explicitly retrying in a new run. Only one worker can run at a time.
+
+### Live setup
 
 Sign in to the GitHub CLI (`gh`), Codex CLI and your chosen engineering provider. Start Docker in Linux container mode. Build the image for the target project. For Python, run the following command.
 
@@ -118,6 +134,20 @@ docker build -t opensource-python:3.13 -f workspace/docker/Dockerfile.python wor
 ```
 
 Create `data/contributers.md` with one GitHub login per line. Keep that spelling. Discovery updates the local `repos.md` queue. Evaluation consumes Codex allowance and regenerates the tracked candidate report from local history.
+
+Target runs start with a contributor scan, then prioritize ready issues. As needed, David looks for more repositories and screens one queued project at a time. By default, it checks up to 20 repositories and 50 contributors per scan, with up to three expansion rounds after the initial scan. A new seed needs at least 10 distinct merged outside PRs across five or more public projects in 90 days. Newly discovered repositories get priority in the next scan.
+
+The dashboard and CLI use the same target engine. This example **starts a live run** aiming for ten distinct approvals. Python handles orchestration. No PR is published.
+
+```powershell
+& $python -B -m david run --target-patches 10 --provider agy --model gemini-4-hydrogen --effort low
+```
+
+Use `--no-discover-repos` or `--no-discover-contributors` to disable expansion. `--max-repos` caps evaluations. Use `--dry-run` for an offline preview of existing candidates only.
+
+### Try one assignment manually
+
+The original `--limit` command caps eligible issues attempted. You can run discovery and evaluation separately.
 
 ```powershell
 & $python -B -m discovery.find_repos

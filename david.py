@@ -77,14 +77,14 @@ class Screener:
         return answer
 
 
-def screen(root, args, github, journal):
+def screen(root, args, github, journal, *, only=None):
     directory = root / "workspace" / "evaluation"
     directory.mkdir(parents=True, exist_ok=True)
     repo_file = root / "repos.md"
     with closing(evaluation.open_state(directory / "state.sqlite3")) as db:
         done, failures, _, ready = evaluation.run_batch(
-            db, read_repos(repo_file), args.evaluate, github, Screener(journal, args.evaluation_model),
-            directory, root / "data" / "final-candidates.md", repo_file)
+            db, read_repos(repo_file), 1 if only else args.evaluate, github, Screener(journal, args.evaluation_model),
+            directory, root / "data" / "final-candidates.md", repo_file, only=only)
     print(f"Evaluated {done} repositories, {failures} pending retry, {ready} READY")
     return failures
 
@@ -128,14 +128,14 @@ def failure_status(error):
     return "BLOCKED"
 
 
-async def process(root, args, journal):
+async def process(root, args, journal, *, items=None, github=None):
     source = root / "workspace/evaluation/state.sqlite3"
-    github = None
     failed = False
     if args.evaluate:
         github = GitHubEvidence(github_client(require_auth=True))
         failed = bool(screen(root, args, github, journal))
-    items = queue(source, journal.db, args.retry_blocked)
+    if items is None:
+        items = queue(source, journal.db, args.retry_blocked)
     if not items:
         print("No pending READY issues. Use --evaluate N to screen more repositories.")
     count = 0
@@ -180,6 +180,73 @@ async def process(root, args, journal):
     return int(failed)
 
 
+async def run_target(root, db, config, *, resume=None, control=lambda: "", started=None):
+    from orchestration.runs import Target, Stopped, approved, expand, flags, initial_scan
+
+    log = Target(db, config, resume, control)
+    if started:
+        started(log.run_id)
+    args = argparse.Namespace(**config.model_dump(), evaluate=None, dry_run=False, limit=1)
+    try:
+        client = github_client(require_auth=True)
+        client.checkpoint = log.boundary
+        github = GitHubEvidence(client)
+        initial_scan(root, client, log)
+        while approved(db, log.run_id) < config.target_patches:
+            log.boundary()
+            visited = {(repo.lower(), issue) for repo, issue in db.execute("""
+                SELECT repo,issue FROM run_jobs r JOIN jobs j ON r.job=j.id
+                WHERE r.run=? AND r.status NOT IN ('RUNNING','PAUSED')
+            """, (log.run_id,))}
+            items = queue(root / "workspace/evaluation/state.sqlite3", db, config.retry_blocked)
+            item = next((i for i in items if (i[0].lower(), i[1]["issue_number"]) not in visited), None)
+            if item:
+                await process(root, args, log, items=[item], github=github)
+                if log.pending or log.missing_usage:
+                    return log.end("BLOCKED", "Incomplete model usage. Inspect before retrying")
+                continue
+
+            log.check("engineering")
+            screened = dict(db.execute("SELECT lower(repo),done FROM screenings WHERE run=?", (log.run_id,)))
+            if len(screened) < config.max_repos and log.can_expand():
+                expand(root, client, log)
+                log.boundary()
+            todo = [r for r, (_, done) in flags(root).items() if not done and not screened.get(r.lower())]
+            if not todo:
+                if len(screened) < config.max_repos and log.can_expand():
+                    continue
+                return log.end("EXHAUSTED", "No more eligible issues or queued repositories")
+            repo = todo[0]
+            if repo.lower() not in screened and len(screened) >= config.max_repos:
+                return log.end("LIMIT", "Repository evaluation limit reached")
+            db.execute("INSERT OR IGNORE INTO screenings(run,repo) VALUES (?,?)", (log.run_id, repo))
+            log.event("screening", repo)
+            screen(root, args, github, log, only=repo)
+            db.execute("UPDATE screenings SET done=1 WHERE run=? AND repo=?", (log.run_id, repo))
+        return log.end("COMPLETED", "Patch target reached")
+    except Stopped as request:
+        return log.end("PAUSED" if str(request) == "pause" else "STOPPED", "Requested by user")
+    except BudgetStop as error:
+        return log.end("LIMIT", str(error))
+    except KeyboardInterrupt:
+        log.end("INTERRUPTED", "Worker interrupted")
+        raise
+    except Exception as error:
+        log.end("BLOCKED", str(error)[:500])
+        raise
+
+
+def target_options(root, args):
+    from orchestration.runs import Options
+
+    config = root / "engineering.local.toml"
+    if not config.exists() and args.provider is None and args.model is None:
+        args.provider, args.model = "agy", "gemini-4-hydrogen"
+        args.effort = args.effort or "low"
+    args.provider, args.model, args.effort = agent.settings(args, config)
+    return Options(**{k: v for k, v in vars(args).items() if k in Options.model_fields and v is not None})
+
+
 def status(db):
     if db is None:
         print("No saved jobs.")
@@ -197,7 +264,9 @@ def main(argv=None, *, root=runner.ROOT):
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("status", help="Show local job results without contacting providers")
     run = commands.add_parser("run", help="Select, engineer, verify and review public issues")
-    run.add_argument("--limit", type=positive_int, default=1, help="Maximum eligible jobs (default 1)")
+    goal = run.add_mutually_exclusive_group()
+    goal.add_argument("--target-patches", type=positive_int, help="Aim for N new, verified and approved local patches")
+    goal.add_argument("--limit", type=positive_int, default=1, help="Maximum eligible jobs (default 1)")
     run.add_argument("--dry-run", action="store_true", help="Preview the local queue offline")
     run.add_argument("--retry-blocked", action="store_true", help="Retry blocked jobs, including uncertain calls")
     run.add_argument("--evaluate", type=positive_int, metavar="N", help="Screen up to N queued repositories first")
@@ -212,18 +281,40 @@ def main(argv=None, *, root=runner.ROOT):
     run.add_argument("--postgres", action="store_true")
     run.add_argument("--no-cache", action="store_true")
     run.add_argument("--repairs", type=int, choices=range(repair.MAX_REPAIRS + 1), default=repair.MAX_REPAIRS)
-    run.add_argument("--max-attempts", type=positive_int, default=3, help="New engineering attempts across all jobs")
-    run.add_argument("--max-calls", type=positive_int, default=12, help="New model sessions across all stages")
-    run.add_argument("--max-tokens", type=positive_int, default=500_000, help="Stop after this many reported tokens")
+    run.add_argument("--max-attempts", type=positive_int, help="New engineering attempts across all jobs")
+    run.add_argument("--max-calls", type=positive_int, help="New model sessions across all stages")
+    run.add_argument("--max-tokens", type=positive_int, help="Stop after this many reported tokens")
+    run.add_argument("--max-repos", type=positive_int, help="Target mode evaluation cap")
+    run.add_argument("--discover-repos", action=argparse.BooleanOptionalAction, default=True)
+    run.add_argument("--discover-contributors", action=argparse.BooleanOptionalAction, default=True)
+    for option in ("rounds", "scan-size", "checks", "min-merges", "min-repos", "days"):
+        run.add_argument("--" + option, type=positive_int)
+    ui = commands.add_parser("ui", help="Open the local dashboard")
+    ui.add_argument("--no-browser", action="store_true")
     args = parser.parse_args(argv)
+    if args.action == "ui":
+        from dashboard.server import serve
+        return serve(root, not args.no_browser)
+    if args.action == "run":
+        if args.target_patches:
+            if args.evaluate:
+                parser.error("Use --max-repos with --target-patches instead of --evaluate")
+            args.limit = args.target_patches
+        else:
+            args.max_attempts = args.max_attempts or 3
+            args.max_calls = args.max_calls or 12
+            args.max_tokens = args.max_tokens or 500_000
     preview = args.action == "status" or args.dry_run
-    if args.action == "run" and ((args.evaluate and args.dry_run) or (args.evaluation_model and not args.evaluate)):
+    if args.action == "run" and ((args.evaluate and args.dry_run) or (args.evaluation_model and not args.evaluate and not args.target_patches)):
         parser.error("--evaluate requires a live run and --evaluation-model requires --evaluate")
     try:
         with state(root / "workspace/orchestration/state.sqlite3", readonly=preview) as db:
             if args.action == "status":
                 status(db)
                 return 0
+            if args.target_patches and not preview:
+                outcome = asyncio.run(run_target(root, db, target_options(root, args)))
+                return int(outcome != "COMPLETED")
             journal = Journal(db, args)
             try:
                 return asyncio.run(process(root, args, journal))

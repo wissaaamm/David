@@ -39,7 +39,30 @@ def state(path, *, readonly=False):
                 started TEXT DEFAULT CURRENT_TIMESTAMP
             );
             CREATE INDEX IF NOT EXISTS checkpoint ON calls(job, phase, step);
+            CREATE TABLE IF NOT EXISTS runs (
+                id INTEGER PRIMARY KEY, config TEXT NOT NULL, status TEXT DEFAULT 'RUNNING',
+                reason TEXT DEFAULT '', started INTEGER DEFAULT (unixepoch()), ended INTEGER,
+                expansion TEXT DEFAULT '{}'
+            );
+            CREATE TABLE IF NOT EXISTS run_jobs (
+                run INTEGER REFERENCES runs, job INTEGER REFERENCES jobs, status TEXT,
+                detail TEXT, directory TEXT, PRIMARY KEY(run,job)
+            );
+            CREATE TABLE IF NOT EXISTS events (
+                id INTEGER PRIMARY KEY, run INTEGER REFERENCES runs, job INTEGER,
+                stage TEXT, message TEXT, created INTEGER DEFAULT (unixepoch())
+            );
+            CREATE INDEX IF NOT EXISTS timeline ON events(run,id);
+            CREATE TABLE IF NOT EXISTS screenings (
+                run INTEGER REFERENCES runs, repo TEXT COLLATE NOCASE, done INTEGER DEFAULT 0,
+                PRIMARY KEY(run,repo)
+            );
         """)
+        if "run_id" not in {row[1] for row in db.execute("PRAGMA table_info(calls)")}:
+            db.execute("ALTER TABLE calls ADD COLUMN run_id INTEGER REFERENCES runs")
+        db.execute("CREATE INDEX IF NOT EXISTS run_usage ON calls(run_id)")
+        # The exclusive worker lock proves that no previous writer is still active.
+        db.execute("UPDATE runs SET status='INTERRUPTED', ended=unixepoch() WHERE status='RUNNING'")
         yield db
 
 
@@ -49,6 +72,10 @@ class Journal:
         self.job = self.pending = None
         self.calls = self.attempts = self.tokens = 0
         self.missing_usage = False
+        self.run_id = None
+
+    def event(self, stage, message=""):
+        """Target runs persist these checkpoints for the live dashboard."""
 
     def claim(self, repo, issue, sha):
         self.job = self.db.execute("""
@@ -77,6 +104,7 @@ class Journal:
             raise BudgetStop("Engineering attempt limit reached")
 
     def begin(self, phase, step, inputs):
+        self.event(phase, str(step) if phase != "review" else "")
         fingerprint = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
         # Screening has no job yet. Changed issue evidence starts a new evaluation.
         key = f"{step}:{fingerprint}" if phase == "evaluation" else str(step)
@@ -94,8 +122,8 @@ class Journal:
                 raise RuntimeError(f"Unconfirmed {phase} call. Use --retry-blocked to allow another request")
         self.check(phase)
         self.pending = self.db.execute(
-            "INSERT INTO calls(job,phase,step,fingerprint) VALUES (?,?,?,?)",
-            (self.job, phase, key, fingerprint)).lastrowid
+            "INSERT INTO calls(job,phase,step,fingerprint,run_id) VALUES (?,?,?,?,?)",
+            (self.job, phase, key, fingerprint, self.run_id)).lastrowid
         self.calls += 1
         self.attempts += int(phase == "engineering")
 

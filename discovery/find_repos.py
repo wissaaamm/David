@@ -129,6 +129,8 @@ def mark_repos(path, repos, *, contributors_checked=False, processed=False):
 
 
 class GitHub:
+    checkpoint = None
+
     def __init__(self, token=None, cli=None):
         self.cli = cli
         self.headers = {"Accept": "application/vnd.github+json", "Accept-Encoding": "gzip"}
@@ -167,6 +169,8 @@ class GitHub:
 
     def request(self, endpoint, body=None):
         for attempt in range(3):
+            if self.checkpoint:
+                self.checkpoint()
             try:
                 return json.loads(self.read_response(endpoint, body))
             except HTTPError as exc:

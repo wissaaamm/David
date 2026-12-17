@@ -59,7 +59,7 @@ class ResumeTests(unittest.TestCase):
                 [merge("alice", "org/one"), merge("bob", "org/one")], [],
                 [], [merge("bob", "org/one")],
             ]
-            options = ["--max-seed-repos", "1", "--max-candidates", "1", "--min-repos", "1"]
+            options = ["--max-seed-repos", "1", "--max-candidates", "1", "--min-repos", "1", "--min-merges", "1"]
             with patch.object(finder, "ROOT", root), patch.object(finder, "github_client", return_value=github):
                 with redirect_stdout(io.StringIO()):
                     self.assertEqual(finder.main(options), 0)
@@ -85,9 +85,9 @@ class ResumeTests(unittest.TestCase):
             ]
             with patch.object(finder, "ROOT", root), patch.object(finder, "github_client", return_value=github):
                 with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
-                    self.assertEqual(finder.main(["--min-repos", "1"]), 1)
+                    self.assertEqual(finder.main(["--min-repos", "1", "--min-merges", "1"]), 1)
                     self.assertEqual(seed.read_text(encoding="utf-8").splitlines(), ["existing"])
-                    self.assertEqual(finder.main(["--min-repos", "1"]), 0)
+                    self.assertEqual(finder.main(["--min-repos", "1", "--min-merges", "1"]), 0)
             self.assertEqual(seed.read_text(encoding="utf-8").splitlines(), ["existing", "alice", "bob"])
             self.assertEqual([call.args[0] for call in github.search_prs.call_args_list], [
                 "repo:org/one is:merged", "author:alice is:merged", "author:bob is:merged", "author:bob is:merged",
