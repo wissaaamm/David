@@ -135,6 +135,16 @@ def apply_patch(session, patch):
     return tools
 
 
+class IncompleteSuite(ValueError):
+    def __init__(self, missing):
+        super().__init__("Incomplete JUnit suite")
+        self.missing = missing
+
+
+class SubtestMismatch(RuntimeError):
+    """Pytest counted successful subtests without emitting their JUnit cases."""
+
+
 def junit(data):
     """Reject ambiguous, incomplete, or empty evidence instead of passing it."""
     if re.search(br"<!\s*(DOCTYPE|ENTITY)", data, re.I):
@@ -147,8 +157,9 @@ def junit(data):
     cases, messages = {}, {}
     for suite in root.iter("testsuite"):
         if not suite.findall("testsuite") and "tests" in suite.attrib:
-            if int(suite.attrib["tests"]) != len(suite.findall("testcase")):
-                raise ValueError("Incomplete JUnit suite")
+            missing = int(suite.attrib["tests"]) - len(suite.findall("testcase"))
+            if missing:
+                raise IncompleteSuite(missing)
         for case in suite.findall("testcase"):
             group = case.get("classname") or case.get("class") or suite.get("name", "")
             key = group + "::" + case.get("name", "")
@@ -204,7 +215,14 @@ def run_check(session, argv, timeout, record, *, quality=False):
                            10, subprocess.DEVNULL, limit=16 * MAX_OUTPUT)
     if xml.returncode or xml.truncated:
         raise RuntimeError("Missing or oversized JUnit report")
-    cases, messages = junit(xml.output)
+    try:
+        cases, messages = junit(xml.output)
+    except IncompleteSuite as error:
+        summary = re.sub(rb"\x1b\[[0-9;]*m", b"", result.output[-2000:])
+        if (not result.returncode and error.missing > 0 and
+                re.search(rb"\b%d subtests? passed\b" % error.missing, summary)):
+            raise SubtestMismatch(f"JUnit omitted {error.missing} passed subtests") from error
+        raise
     record["tests"] = cases
     if result.returncode != int(any(status in FAILURES for status in cases.values())):
         raise RuntimeError("Command exit status inconsistent with JUnit results")

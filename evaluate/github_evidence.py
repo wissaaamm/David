@@ -40,6 +40,29 @@ SECURITY_ISSUE = re.compile(
     r"(?:SQL|command|script) injection|cross.site scripting|SSRF|XSS|"
     r"denial.of.service|remote crash|buffer overflow|use.after.free)\b", re.I,
 )
+NON_BUG = re.compile(r"\b(?:feature request|enhancement|question|support request|documentation|"
+                     r"proposal|duplicate|wontfix|invalid)\b", re.I)
+SYMPTOM = re.compile(
+    r"\b(?:bug|regression|crash(?:es|ed)?|fails?|broken|incorrect|wrong|unexpected|"
+    r"actual (?:behavior|behaviour|result|output)|instead of|does(?:n't| not) work)\b|\bactual:", re.I)
+REPRO = re.compile(r"\b(?:to reproduce|steps to reproduce|repro(?:duction)?|minimal example|"
+                   r"expected (?:behavior|behaviour|result|output))\b|\bexpected:|```\w*\s*\S", re.I)
+ERROR = re.compile(r"Traceback \(most recent call last\)|\b[A-Z]\w*(?:Error|Exception):\s*\S|"
+                   r"\bSQLSTATE\[\w+\]")
+
+
+def likely_bug(issue):
+    """Cheap screening only. Full eligibility, policy and model triage still apply."""
+    labels = [label["name"] for label in issue["labels"]["nodes"]]
+    title = issue["title"]
+    body = (issue.get("body") or "")[:6000]
+    if (issue["assignees"]["totalCount"] or issue["labels"]["pageInfo"]["hasNextPage"]
+            or any(NON_BUG.search(label) for label in labels)
+            or NON_BUG.match(title.lstrip("[ ")) or SECURITY_ISSUE.search(" ".join([title, body, *labels]))):
+        return False
+    text = title + "\n" + body
+    signals = (SYMPTOM.search(text), REPRO.search(body), ERROR.search(text))
+    return bool(body.strip()) and sum(map(bool, signals)) >= 2
 
 
 class GitHubEvidence:
@@ -95,8 +118,6 @@ class GitHubEvidence:
             item["name"] for item in metadata["labels"]["nodes"]
             if BUG_LABEL.search(item["name"]) and not SECURITY_ISSUE.search(item["name"])
         ]
-        if not labels:
-            return []
         # Passing several labels to Repository.issues requires all of them.
         # Aliases collect each label's newest issues in the same request.
         fields = " ".join(
@@ -106,13 +127,23 @@ class GitHubEvidence:
         )
         result = self.repository(name, """
             query($owner: String!, $name: String!) {
-              repository(owner: $owner, name: $name) { """ + fields + """ }
+              repository(owner: $owner, name: $name) {
+                recent: issues(first: 20, states: OPEN, orderBy: {field: CREATED_AT, direction: DESC}) {
+                  nodes {
+                    number createdAt title body assignees(first: 1) { totalCount }
+                    labels(first: 25) { nodes { name } pageInfo { hasNextPage } }
+                  }
+                }
+              """ + fields + """ }
             }
         """)
         numbers = {
             issue["number"]: issue["createdAt"]
-            for connection in result.values() for issue in connection["nodes"]
+            for key, connection in result.items() if key != "recent" for issue in connection["nodes"]
         }
+        for issue in result["recent"]["nodes"]:
+            if likely_bug(issue):
+                numbers[issue["number"]] = issue["createdAt"]
         return sorted(numbers, key=lambda number: (numbers[number], number), reverse=True)[:5]
 
     def issue(self, name, number):

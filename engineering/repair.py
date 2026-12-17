@@ -26,10 +26,14 @@ def retryable(verdict, *, test_locked=False):
     return False
 
 
-def prompt(task, plan, previous, number, findings=None):
+def prompt(task, plan, previous, number, findings=None, *, seeded=False):
     scope = (f"Only edit these implementation files: {', '.join(plan.sources)}. "
              "Leave pre-existing tests and test configuration unchanged.")
     if previous is None:
+        if seeded:
+            return (f"{task}\nA controller-generated regression in {plan.test} is already applied. "
+                    "It failed on the original for the reported reason. Keep it byte-for-byte unchanged. "
+                    f"Inspect get_diff, fix the implementation and rerun relevant tests. {scope}")
         return (f"{task}\nCreate the regression in a new file {plan.test}. {scope} "
                 "Observe the regression failing for the reported reason before fixing it.")
     feedback = {}
@@ -127,7 +131,7 @@ async def _proposal(provider, request, fresh, patch, work, result, journal, iden
 
 
 async def run(provider, task, plan, fresh, directory, report, *, repairs, use_cache,
-              reviewer=None, journal=None):
+              reviewer=None, journal=None, seed=None):
     """Reuse immutable preparation inputs, never a model workspace or a patched result."""
     if type(repairs) is not int or not 0 <= repairs <= MAX_REPAIRS:
         raise ValueError("Invalid repair budget")
@@ -140,7 +144,8 @@ async def run(provider, task, plan, fresh, directory, report, *, repairs, use_ca
     totals = {key: 0 for key in USAGE}
     attempts = []
     seen = {}
-    patch = previous = locked_test = None
+    patch = locked_test = seed
+    previous = None
     findings = []
     report.update(attempts=attempts, total_usage=totals, max_repairs=repairs)
     if reviewer:
@@ -153,7 +158,7 @@ async def run(provider, task, plan, fresh, directory, report, *, repairs, use_ca
         verdict = dict(status="NOT_RUN", verified=False, reason="Attempt interrupted", stages=[])
         stop = "interrupted"
         try:
-            request = prompt(task, plan, previous, number - 1, findings)
+            request = prompt(task, plan, previous, number - 1, findings, seeded=seed is not None)
             patch = await _proposal(provider, request, fresh, patch, work, result, journal, identity, plan)
             digest = result["patch_sha256"]
             verdict = _check(fresh, patch, digest, plan, identity, seen, locked_test, use_cache)

@@ -30,9 +30,12 @@ TRIAGE = object_schema(
     policy_quote=TEXT,
     leads={"type": "array", "items": NUM, "maxItems": 2},
 )
+PYTHON_EXAMPLE = object_schema(module=TEXT, function=TEXT, args_json=TEXT, kwargs_json=TEXT,
+                               actual_json=TEXT, expected_json=TEXT)
 REPORT = object_schema(
     status=choices(*STATUSES), expected=TEXT, actual=TEXT, root_cause=TEXT,
     fix=TEXT, regression_test=TEXT, reason=TEXT,
+    python_example={"anyOf": [PYTHON_EXAMPLE, {"type": "null"}]},
     evidence={
         "type": "array", "items": object_schema(path=TEXT, start=NUM, end=NUM, explanation=TEXT),
         "maxItems": 8,
@@ -58,6 +61,13 @@ inclusive line ranges and a null report. Each range may be at most 120 lines. Wh
 remaining request budget is zero, return a report and no requests.
 Use READY only for a focused fix with clear evidence from the supplied excerpts and a
 concrete regression test. Cite only line ranges shown in those excerpts, with an explanation.
+Include the relevant existing test file in your evidence when available.
+For a Python wrong-return-value bug reproducible by directly calling a project function,
+provide python_example with its importable module, function name, JSON positional array,
+JSON keyword object and JSON scalar results. Encode each JSON value as a string.
+Only use scalar arguments. Include the exact observed and expected values in the actual and
+expected descriptions, quoting string results. Use null for python_example when unsupported
+or uncertain. Never invent values.
 Set ISSUE_DISCUSSION and cite the issue or comment URL only when it contains reproduction
 evidence. Use NEEDS_VERIFICATION otherwise. Never claim that you ran a test.
 Use ALREADY_ADDRESSED if an existing or active fix covers the issue, REJECTED for out-of-scope

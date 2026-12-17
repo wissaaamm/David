@@ -69,6 +69,8 @@ def check(session, details, *, postgres=False, targeted=None):
     if runtime == "python":
         details["version"] = _probe(session, "Python", ["python", "-V"])
         _probe(session, "Installed packages", ["python", "-m", "pip", "check"])
+        details["pytest_version"] = _probe(session, "pytest version", [
+            "python", "-c", "import pytest; print(pytest.__version__)"])[:64]
         details["imported"] = _probe(session, "Project import", ["python", "-c", IMPORT])[:128]
         if postgres:
             _probe(session, "PostgreSQL", ["python", "-c", PY_PG])
@@ -87,6 +89,8 @@ def check(session, details, *, postgres=False, targeted=None):
     record = {}
     try:
         messages = verification.run_check(session, targeted, 60, record)
+    except verification.SubtestMismatch:
+        raise
     except (RuntimeError, ValueError, ET.ParseError) as error:
         excerpt = record.get("excerpt", "")[-400:]
         raise RuntimeError(f"Test discovery or execution failed: {error}. {excerpt}") from error
@@ -125,13 +129,14 @@ def main(argv=None):
                 from engineering.verify import load_plan
                 plan = load_plan(args.plan)
                 plan.check_target(args.repo, args.commit, args.runtime)
-            with runner.prepared_repository(args.repo, args.commit, args.runtime, profile=args.deps,
-                                            postgres=args.postgres, refresh=args.refresh_deps,
-                                            details=details) as (fresh, _):
-                if plan:
-                    plan.check_target(args.repo, args.commit, details["runtime"])
-                with fresh() as session:
-                    check(session, details, postgres=args.postgres, targeted=plan.targeted if plan else None)
+            def planner(tree, selection, blob):
+                plan.check_target(args.repo, args.commit, selection.runtime)
+                return plan
+
+            with runner.preflighted_repository(args.repo, args.commit, args.runtime, profile=args.deps,
+                                               postgres=args.postgres, refresh=args.refresh_deps,
+                                               details=details, planner=planner if plan else None):
+                pass
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         details.update(status="BLOCKED", reason=str(error)[:1000])
     print(json.dumps(details, indent=2))

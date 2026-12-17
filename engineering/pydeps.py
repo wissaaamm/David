@@ -1,5 +1,6 @@
 """Resolve index wheels without project code, then install them only offline."""
 
+import configparser
 import hashlib
 import json
 import os
@@ -15,6 +16,8 @@ from engineering.sandbox import _container
 
 
 CACHE = Path(__file__).resolve().parents[1] / "workspace" / "engineering" / "wheels"
+COMPAT_CACHE = CACHE.parent / "pytest-compat"
+COMPAT_PYTEST = "pytest==8.4.2"
 GROUPS = ("test", "tests", "testing", "dev")
 
 
@@ -40,6 +43,11 @@ def manifest(files, blob):
             raise ValueError("Expected a list of at most 256 Python dependencies in total")
         requirements.extend(_requirement(value) for value in group)
 
+    def minimum_pytest(minimum):
+        if not isinstance(minimum, str) or not re.fullmatch(r"\d+(?:\.\d+){0,2}", minimum):
+            raise ValueError("Invalid pytest minversion")
+        add([f"pytest>={minimum}"])
+
     project, version = {}, ""
     if "pyproject.toml" in files:
         metadata = tomllib.loads(read("pyproject.toml"))
@@ -60,6 +68,22 @@ def manifest(files, blob):
         tools = metadata.get("tool", {})
         if isinstance(tools, dict) and "poetry" in tools and "dependencies" not in project:
             raise ValueError("Poetry dependency resolution is unsupported")
+        pytest = tools.get("pytest", {}) if isinstance(tools, dict) else {}
+        if isinstance(pytest, dict) and "pytest.ini" not in files:
+            if pytest.keys() - {"ini_options"}:
+                # Older pytest silently ignores native TOML settings, including test selection.
+                add(["pytest>=9"])
+            section = pytest.get("ini_options", pytest)
+            if isinstance(section, dict) and "minversion" in section:
+                minimum_pytest(section["minversion"])
+    if "pytest.ini" in files:
+        config = configparser.ConfigParser(interpolation=None)
+        try:
+            config.read_string(read("pytest.ini"))
+        except configparser.Error as error:
+            raise ValueError("Invalid pytest.ini") from error
+        if config.has_option("pytest", "minversion"):
+            minimum_pytest(config.get("pytest", "minversion"))
     if ".python-version" in files:
         pin = read(".python-version").strip()
         if not re.fullmatch(r"\d{1,2}\.\d{1,2}(?:\.\d{1,3})?", pin):
@@ -144,6 +168,27 @@ def resolve(spec, images, *, refresh=False, cache=CACHE):
     finally:
         Path(temp.name).unlink(missing_ok=True)
     return bundle, "refreshed" if refresh else "miss"
+
+
+def compatibility_file(repository, commit, spec, images):
+    identity = [repository, commit, spec, images, COMPAT_PYTEST]
+    return COMPAT_CACHE / hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+
+
+def compatible(spec):
+    # Keep every project constraint. Pip must reject an incompatible pin.
+    if len(spec["requirements"]) >= 256:
+        raise ValueError("No room for a pytest compatibility constraint")
+    return dict(spec, requirements=[*spec["requirements"], COMPAT_PYTEST])
+
+
+def remember_compatibility(path, digest):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.parent.resolve() != path.parent:
+        raise ValueError("Compatibility cache must be local to David")
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        stream.write(digest.encode("ascii"))
+    os.replace(stream.name, path)
 
 
 def install(session, spec, bundle):

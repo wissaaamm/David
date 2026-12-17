@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-from engineering import agent, plan, runner, verify
+from engineering import agent, plan, reproduction, runner, verify
 from engineering.providers import Model, ModelResult
 from engineering.test_environment import write_tree
 from evaluate.evaluate_repos import open_state, store_evaluation
@@ -32,6 +32,76 @@ def generate(report=REPORT, files=FILES, **kwargs):
 
 
 class PlanTests(unittest.TestCase):
+    def test_evaluated_python_example_with_unicode_and_keyword_arguments(self):
+        data = dict(module="calc", function="shorten", args_json='["தமிழ்"]',
+                    kwargs_json='{"max_length":4,"unicode":true}', actual_json='"தமிழ"', expected_json='"தமி"')
+        report = dict(REPORT, actual="Returns 'தமிழ' for this input.", expected="Should return 'தமி'.")
+        self.assertEqual(generate(report).expected_failure, "assert 'தமிழ' == 'தமி'")
+        report["python_example"] = data
+        generated = generate(report)
+        code, signature = reproduction.example(report, generated.sources)
+        self.assertIn("shorten('தமிழ்', max_length=4, unicode=True)", code)
+        self.assertEqual(signature, generated.expected_failure)
+        for change in (dict(module="os"), dict(function="f(); import os"), dict(kwargs_json='{"class":1}'),
+                       dict(args_json="[danger()]"), dict(actual_json='"not reported"'),
+                       dict(expected_json='"wrong"'), dict(actual_json="NaN")):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                generate(dict(report, python_example=data | change))
+        self.assertEqual(generate(dict(report, python_example={}), expected_failure="manual").expected_failure,
+                         "manual")
+
+    def test_probe_requires_exact_original_assertion_and_no_other_failures(self):
+        generated = generate()
+        for tests, message in [({"case": "failed"}, "ValueError: assert 3 == 2"),
+                               ({"case": "failed"}, "AssertionError: assert 3 == 20"),
+                               ({"case": "passed"}, ""), ({"case": "skipped"}, ""),
+                               ({"case": "error"}, "SyntaxError"), ({"x": "failed", "y": "passed"}, "")]:
+            def check(session, argv, timeout, record):
+                record["tests"] = tests
+                return {"case": message}
+
+            with self.subTest(tests=tests, message=message), TemporaryDirectory() as tmp, \
+                 patch.object(reproduction, "AgentTools") as tools, \
+                 patch("engineering.verification.run_check", side_effect=check), self.assertRaises(ValueError):
+                tools.return_value.get_diff.return_value = "test"
+                reproduction.capture(nullcontext, generated, "source", Path(tmp))
+
+    @unittest.skipUnless(os.getenv("DAVID_DOCKER_TEST") == "1", "requires local Docker")
+    def test_proven_regression_precedes_first_model_and_cannot_be_changed(self):
+        data = dict(module="calc", function="increment", args_json="[1]", kwargs_json="{}",
+                    actual_json="3", expected_json="2")
+        files = FILES | {"src/calc.py": "value = 3\ndef increment(n): return n + 2\n"}
+        provider = AsyncMock()
+        provider.list_models.return_value = [Model("small", "Small")]
+
+        async def solve(model, task, call):
+            self.assertIn("byte-for-byte", task)
+            self.assertIn("+    result = increment(1)", call("get_diff", {}))
+            call("edit_file", dict(path="src/calc.py", content=files["src/calc.py"].replace("+ 2", "+ 1")))
+            call("edit_file", dict(path="tests/test_calc_regression.py", content="def test_other(): pass\n"))
+            return ModelResult("changed the test", 3, 10, 1)
+
+        provider.run.side_effect = solve
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sha = write_tree(root, files)
+            with patch.object(runner, "checkout", return_value=nullcontext(root)), \
+                 patch.object(plan, "candidate", return_value=dict(REPORT, commit=sha, python_example=data)), \
+                 patch("engineering.providers.agy.connect") as connect, \
+                 patch.object(agent, "execute", partial(agent.execute, runs=root/"out")), \
+                 patch("builtins.print"), patch("sys.stderr"), self.assertRaises(SystemExit):
+                connect.return_value.__aenter__.return_value = provider
+                asyncio.run(agent.main(["--repo", "org/repo", "--issue", "9",
+                                        "--provider", "agy", "--model", "small"]))
+            provider.run.assert_awaited_once()
+            run = next((root/"out").iterdir())
+            proof = json.loads((run/"reproduction.json").read_text())
+            self.assertEqual(proof["matched_failure"], "assert 3 == 2")
+            self.assertEqual(proof["matched_failure"], verify.load_plan(run/"plan.json").expected_failure)
+            verdict = json.loads((run/"verification.json").read_text())
+            self.assertEqual(verdict["status"], "REJECTED")
+            self.assertIn("proven regression", verdict["reason"])
+
     def test_saved_evaluation_requires_ready_complete_matching_commit(self):
         with TemporaryDirectory() as tmp:
             state = Path(tmp) / "eval.db"
@@ -142,19 +212,22 @@ class PlanTests(unittest.TestCase):
 
         async def solve(model, task, call):
             self.assertIn("tests/test_calc_regression.py", task)
-            call("edit_file", dict(path="tests/test_calc_regression.py",
-                                   content="from calc import value\ndef test_calc(): assert value == 2\n"))
-            call("edit_file", dict(path="src/calc.py", content="value = 2\n", expected="value = 3\n"))
+            self.assertIn("result = calculate()", call("get_diff", {}))
+            call("edit_file", dict(path="src/calc.py", content="value = 2\ndef calculate(): return value\n",
+                                   expected=files["src/calc.py"]))
             return ModelResult("done", 2, 1, 1)
 
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            sha = write_tree(root, FILES)
+            files = FILES | {"src/calc.py": "value = 3\ndef calculate(): return value\n"}
+            sha = write_tree(root, files)
+            sample = dict(module="calc", function="calculate", args_json="[]", kwargs_json="{}",
+                          actual_json="3", expected_json="2")
             provider = AsyncMock()
             provider.list_models.return_value = [Model("small", "Small")]
             provider.run.side_effect = solve
             with patch.object(runner, "checkout", side_effect=lambda *_: nullcontext(root)), \
-                 patch.object(plan, "candidate", return_value=dict(REPORT, commit=sha)), \
+                 patch.object(plan, "candidate", return_value=dict(REPORT, commit=sha, python_example=sample)), \
                  patch("engineering.providers.agy.connect") as connect, \
                  patch("engineering.review.shutil.which", return_value="codex"), \
                  patch("engineering.review.Codex") as reviewer, \
@@ -179,6 +252,10 @@ class PlanTests(unittest.TestCase):
             self.assertEqual(verify.load_plan(saved).commit, sha)
             result = json.loads((saved.parent / "verification.json").read_text())
             self.assertTrue(result["verified"], result)
+            proof = json.loads((saved.parent / "reproduction.json").read_text())
+            self.assertEqual(proof["matched_failure"], result["stages"][0]["matched_failure"])
+            self.assertIn((saved.parent / "reproduction.patch").read_bytes(),
+                          (saved.parent / "changes.patch").read_bytes())
             reviewer.return_value.ask.assert_called_once()
             decision = json.loads((saved.parent / "review.json").read_text())
             self.assertTrue(decision["approved"])

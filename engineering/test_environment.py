@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 import zipfile
 
-from engineering import agent, environment, preflight, pydeps, runner, sandbox, verify
+from engineering import agent, environment, preflight, pydeps, runner, sandbox, verification, verify
 from engineering.providers import Model
 
 
@@ -22,6 +22,83 @@ def manifest(**sources):
 
 
 class DetectionTests(unittest.TestCase):
+    def test_compatibility_pin_preserves_project_constraints(self):
+        spec = manifest(**{"pyproject.toml": """
+[project]
+dependencies = ["pytest>=9"]
+[tool.pytest.ini_options]
+minversion = "9.1"
+"""})
+        self.assertEqual(spec["requirements"], ["pytest>=9", "pytest>=9.1"])
+        fallback = pydeps.compatible(spec)
+        self.assertEqual(fallback["requirements"], [*spec["requirements"], "pytest==8.4.2"])
+        self.assertEqual(manifest(**{"pytest.ini": "[pytest]\nminversion = 8.3"})["requirements"],
+                         ["pytest>=8.3"])
+        self.assertIn("pytest>=9", manifest(**{"pyproject.toml": '[tool.pytest]\ntestpaths=["src"]'})["requirements"])
+        with self.assertRaises(ValueError):
+            manifest(**{"pyproject.toml": '[tool.pytest]\nminversion="--ignore"'})
+
+    def test_only_matching_successful_subtest_reports_trigger_retry(self):
+        xml = b'<testsuite tests="3"><testcase name="test_x"/></testsuite>'
+        for code, output, expected in [
+            (0, b"1 passed, \x1b[32m2 subtests passed\x1b[0m", verification.SubtestMismatch),
+            (1, b"1 failed, 2 subtests passed", verification.IncompleteSuite),
+            (0, b"1 passed, 3 subtests passed", verification.IncompleteSuite),
+            (0, b"1 passed", verification.IncompleteSuite),
+        ]:
+            session = Mock()
+            session.run_command.return_value = sandbox.Result(code, output, False)
+            session._execute.return_value = sandbox.Result(0, xml, False)
+            with self.subTest(output=output), self.assertRaises(expected):
+                verification.run_check(session, ["pytest", "--junitxml={junit}"], 10, {})
+
+    def test_compatibility_retry_cache_and_refresh(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            sha = write_tree(root, {"pyproject.toml": '[project]\ndependencies = ["demo"]'})
+            self.enterContext(patch.object(pydeps, "COMPAT_CACHE", root/"cache"))
+            self.enterContext(patch.object(runner, "checkout", side_effect=lambda *_: nullcontext(root)))
+            images = {"python": "id"}
+            self.enterContext(patch.object(runner, "image_ids", return_value=images))
+            self.enterContext(patch.object(runner, "_snapshot", side_effect=lambda *a, **kw: nullcontext(Mock())))
+            install = self.enterContext(patch.object(pydeps, "install"))
+            resolve = self.enterContext(patch.object(pydeps, "resolve", return_value=(b"bundle", "hit")))
+            check = self.enterContext(patch.object(preflight, "check"))
+
+            def probe(session, details, **kwargs):
+                if "pytest_constraint" not in details:
+                    details["pytest_version"] = "9.2.0"
+                    raise verification.SubtestMismatch("missing subtests")
+                details.update(pytest_version="8.4.2", status="READY")
+
+            check.side_effect = probe
+            details = {}
+            with runner.preflighted_repository("org/demo", sha, details=details) as fresh:
+                with fresh():
+                    self.assertIn(pydeps.COMPAT_PYTEST, install.call_args.args[1]["requirements"])
+            self.assertEqual(check.call_count, 2)
+            self.assertEqual(details["pytest_retry"]["version"], "9.2.0")
+            cached = {}
+            with runner.preflighted_repository("org/demo", sha, details=cached):
+                self.assertNotIn("pytest_retry", cached)
+                self.assertEqual(cached["dependencies_sha256"], details["dependencies_sha256"])
+            self.assertEqual(check.call_count, 3)
+            with runner.prepared_repository("org/demo", sha):
+                self.assertIn(pydeps.COMPAT_PYTEST, resolve.call_args.args[0]["requirements"])
+            self.assertEqual(check.call_count, 3)
+            check.side_effect = RuntimeError("unrelated failure")
+            with self.assertRaisesRegex(RuntimeError, "unrelated"), \
+                 runner.preflighted_repository("org/demo", sha, refresh=True):
+                self.fail("preflight must block")
+            self.assertEqual(check.call_count, 4)
+            self.assertEqual(resolve.call_args.args[0]["requirements"], ["demo"])
+            images["python"] = "new"
+            check.side_effect = verification.SubtestMismatch("untested version")
+            with self.assertRaises(verification.SubtestMismatch), runner.preflighted_repository("org/demo", sha):
+                self.fail("unknown pytest version must block")
+            self.assertEqual(check.call_count, 5)
+            self.assertEqual(len(list((root/"cache").iterdir())), 1)
+
     def test_runtime_matrix_and_overrides(self):
         for file, runtime in (("pyproject.toml", "python"), ("test_fixture.py", "python"),
                               ("composer.json", "php"), ("package.json", "node"),

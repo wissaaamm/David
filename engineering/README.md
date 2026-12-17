@@ -79,7 +79,8 @@ available. The test command has a 60-second limit.
 
 A pre-existing assertion failure is recorded and can still reach the
 engineering agent. Missing imports, test errors, invalid reports, empty or
-entirely skipped samples and setup failures block inference. See the
+entirely skipped samples and setup failures block inference unless the
+bounded pytest retry below resolves a reporting mismatch. See the
 `preflight` section of the agent's `result.json` for the environment and
 sample counts or failure reason. The model catalog may be queried before
 setup. A successful probe starts a clean agent session. Independent patch
@@ -108,6 +109,29 @@ checks the archive digest on reuse and installs wheels offline into
 inputs change or you use `--refresh-deps` with preflight or the agent.
 `--no-cache` controls verification baselines separately. When verifying an
 agent run, a changed image or Python bundle blocks the comparison.
+
+### Pytest compatibility
+
+The pip profile reads numeric pytest `minversion` constraints in root
+`pytest.ini` or the project's pytest settings in `pyproject.toml`. Native
+`[tool.pytest]` settings require pytest 9 or newer. Existing project pins
+still apply. The preflight report records the active pytest version.
+
+When pytest 9 exits successfully but omits passed subtests from the XML,
+David checks whether the missing case count matches the terminal summary.
+If so, it tries one fresh preflight with `pytest==8.4.2` added to the
+original requirements. This runs unittest subtests under their parent
+test. A resolver conflict, another incomplete report or a different active
+version blocks the run. Other malformed reports do not trigger a retry.
+The fallback requires the pip profile and a mismatch during preflight.
+It cannot switch dependencies partway through verification.
+
+After successful preflight, David saves the wheel bundle digest under
+`workspace/engineering/pytest-compat/`, keyed by repository, commit,
+manifest, image IDs and the fallback version. Future runs start with that
+selection and still run preflight. Use `--refresh-deps` to retry the
+project defaults. Inspect `pytest_retry` and `pytest_constraint` in the
+preflight details for the reason and pin.
 
 ## Engineering tools
 
@@ -301,6 +325,14 @@ tracked `data/final-candidates.md` report. Set `--evaluation-model` to
 override the Codex model for screening. A plain run leaves evaluation
 state unchanged.
 
+For each repository the evaluator also checks the latest 20 open issues
+for bug reports without a bug label. It looks for at least two signals
+from symptoms, reproduction steps or expected behavior, and specific
+errors. It filters out assignments, security reports and common non-bug
+categories. The combined list keeps up to five distinct candidates by
+recency, including results from the existing bug-label search. All still
+go through discussion, linked-fix, contribution-policy and model checks.
+
 ### Limits and recovery
 
 | Option | Default | Scope |
@@ -363,10 +395,35 @@ Both use model quota if planning and preflight succeed.
 
 Use the usual runtime, dependency and PostgreSQL options. A plain
 `--task` still runs without verification unless you supply `--auto-plan`
-or `--verify-plan`. David saves `plan.json` in the run directory before
-preflight, runs the targeted command on the original, gives the agent the
-allowed files and runs independent verification after the session closes.
+or `--verify-plan`. David runs the targeted command on the original,
+saves `plan.json` before engineering, gives the agent the allowed files
+and runs independent verification after the session closes.
 Generated plans are bound to the repository, commit and runtime.
+
+### Automatic regression tests
+
+For a Python function with a known wrong return value, the evaluator can
+include a structured `python_example` in its existing inspection response.
+The controller checks the module against the selected source, validates
+names and scalar JSON arguments, and cross-checks both return values
+against the issue assessment. It writes a single plain pytest assertion
+using a fixed template. Issue snippets are never executed as commands.
+
+During an automatic issue run David executes this test alone on a fresh
+original snapshot. It requires exactly one failure with the predicted
+equality assertion. Passing tests, setup errors, skips and unrelated
+failures stop the run before the engineer is called. See
+`reproduction.patch` and `reproduction.json` for the generated test and
+observed JUnit evidence. A successful probe supplies the final plan's
+failure signature. The engineer starts with the test already applied and
+must preserve it exactly. Verification reruns it on both snapshots.
+
+Plan previews predict the assertion without running Docker. Older reports
+and unsupported cases, including PHP and more complex Python setups, use
+the existing evidence-based planner and engineer-written regression path.
+An explicit `--expected-failure` on a single assignment selects that path.
+
+### Plan selection and coverage
 
 - David matches evaluation evidence or paths in the task against regular
   files in the pinned tree. It prefers cited tests, then matching filenames.
@@ -379,7 +436,7 @@ Generated plans are bound to the repository, commit and runtime.
   or the `tests` directory. David never copies shell commands from CI.
   Custom runners, matrix jobs and other runtimes need a manual plan.
 - The original failure must be identifiable before the fix. David recognizes
-  literal equality assertions, numeric return mismatches, specific exception
+  literal equality assertions, numeric and quoted return mismatches, specific exception
   messages and SQLSTATE codes. If ambiguous, supply a known JUnit failure
   fragment with `--expected-failure`. If scope or tests are unclear, use a
   task naming exact paths or a trusted manual plan. No fallback accepts an
@@ -404,7 +461,7 @@ without a plan and standalone patch verification never request repairs.
 
 David selects the provider, model ID and reasoning level once. Provider
 managed choices such as Copilot Auto may still route requests differently.
-Preflight runs once. The controller holds the same pinned source, Docker
+Preflight finishes before the first attempt. The controller holds the same pinned source, Docker
 image IDs, dependency bundle and verification plan for the entire run.
 
 Each repair starts a new model session and an isolated workspace. David

@@ -100,7 +100,7 @@ def evaluate_repository(repo, github, codex, clone_root, open_source=BareSource)
         if not availability(issue):
             issues[number] = issue
     if not issues:
-        return f"No eligible issues among {len(numbers)} recent bug-labeled issues.", []
+        return f"No eligible issues among {len(numbers)} recent bug candidates.", []
 
     triage = codex.ask(
         TRIAGE_PROMPT, {"repository": repo, "guide": guide[:60_000], "issues": list(issues.values())}, TRIAGE,

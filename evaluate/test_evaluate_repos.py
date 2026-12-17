@@ -42,6 +42,29 @@ def source():
 
 
 class InspectionTests(unittest.TestCase):
+    def test_unlabeled_reports_share_a_bounded_deduplicated_queue(self):
+        github = GitHubEvidence(Mock())
+
+        def issue(number, title="Broken output", body="To reproduce: call parse('x')", labels=()):
+            return dict(number=number, createdAt=f"2026-12-{number:02d}", title=title, body=body,
+                        assignees={"totalCount": 0}, labels={"nodes": [{"name": name} for name in labels],
+                                                           "pageInfo": {"hasNextPage": False}})
+
+        recent = [issue(10), issue(9, "Parser", "Minimal example: parse('x') raises ValueError: bad token"),
+                  issue(8, "Outputs A", "Actual behavior: A. Expected behavior: B."),
+                  issue(11, "Support request", "To reproduce a crash, use X"),
+                  issue(12, labels=["enhancement"]), issue(13, body="To reproduce a SQL injection"),
+                  issue(14, body="Please help"), issue(15, "New feature", "Expected behavior: A"),
+                  dict(issue(16), assignees={"totalCount": 1})]
+        with patch.object(github, "repository", return_value={"recent": {"nodes": recent}}) as query:
+            self.assertEqual(github.recent_bugs(REPO, {"labels": {"nodes": []}}), [10, 9, 8])
+            self.assertIn("recent: issues(first: 20", query.call_args.args[1])
+        data = {"recent": {"nodes": recent}, "list0": {"nodes": [
+            {"number": i, "createdAt": f"2026-12-{i:02d}"} for i in (10, 7, 6, 5)]}}
+        with patch.object(github, "repository", return_value=data):
+            self.assertEqual(github.recent_bugs(REPO, {"labels": {"nodes": [{"name": "bug"}]}}),
+                             [10, 9, 8, 7, 6])
+
     def test_evaluation_clones_only_when_there_is_a_lead(self):
         github = Mock(spec=GitHubEvidence)
         github.metadata.return_value = METADATA

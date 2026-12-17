@@ -9,7 +9,7 @@ import re
 import sqlite3
 import subprocess
 
-from engineering import environment, runner, sandbox
+from engineering import environment, reproduction, runner, sandbox
 from engineering.verification import Plan
 
 
@@ -80,8 +80,8 @@ def failure(report, override=None):
     if not matches:
         pairs = re.findall(rf"\breturns? ({NUMBER}) instead of ({NUMBER})(?!\w|\.\d)", actual, re.I)
         if not pairs:
-            got = re.findall(rf"\breturns? ({NUMBER})(?!\w|\.\d)", actual, re.I)
-            wanted = re.findall(rf"\breturns? ({NUMBER})(?!\w|\.\d)", report.get("expected", ""), re.I)
+            got = re.findall(rf"\breturns? ({VALUE})(?!\w|\.\d)", actual, re.I)
+            wanted = re.findall(rf"\breturns? ({VALUE})(?!\w|\.\d)", report.get("expected", ""), re.I)
             if len(got) == len(wanted) == 1:
                 pairs = [(got[0], wanted[0])]
         matches = {f"assert {a} == {b}" for a, b in pairs if a != b}
@@ -179,7 +179,10 @@ def generate(repo, commit, runtime, entries, blob, report, *, expected_failure=N
         raise ValueError(f"Automatic plans do not yet support {runtime}. Supply a trusted manual plan")
     python = runtime == "python"
     sources, test, target, module, tests = _select(report, entries, python)
-    signature = failure(report, expected_failure)
+    if python and report.get("python_example") is not None and expected_failure is None:
+        _, signature = reproduction.example(report, sources)
+    else:
+        signature = failure(report, expected_failure)
     if python:
         base = ["python", "-m", "pytest", "-q", "--junitxml={junit}"]
         full = base.copy()

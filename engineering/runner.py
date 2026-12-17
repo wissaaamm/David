@@ -13,7 +13,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from engineering.sandbox import IMAGES, image_ids, sandbox
-from engineering import dependencies, environment, pydeps
+from engineering import dependencies, environment, pydeps, verification
 from engineering.tools import AgentTools
 
 
@@ -128,8 +128,8 @@ def _composer(selection, blob):
 
 @contextmanager
 def prepared_repository(repository, commit, runtime="auto", *, profile="auto", postgres=False,
-                        details=None, refresh=False, on_tree=None):
-    """Fetch and resolve once, then open independent sessions over identical inputs."""
+                        details=None, refresh=False, on_tree=None, probe=None):
+    """Fetch once, finish any compatibility retry, then freeze the resolved environment."""
     environment.validate(repository, runtime, profile)
     if details is None:
         details = {}
@@ -141,15 +141,14 @@ def prepared_repository(repository, commit, runtime="auto", *, profile="auto", p
             on_tree(directory, selection, blob)
         images = image_ids(runtime, postgres)
         details["images"] = images
-        bundle = None
+        bundle = marker = None
+        fallback = False
         if profile == "pip":
-            spec = pydeps.manifest(set(selection.manifests), blob)
-            details["requirements"] = len(spec["requirements"])
-            bundle, details["wheel_cache"] = pydeps.resolve(spec, images, refresh=refresh)
+            original = pydeps.manifest(set(selection.manifests), blob)
+            marker = pydeps.compatibility_file(repository, commit, original, images)
+            fallback = not refresh and marker.is_file() and not marker.is_symlink()
         elif profile:
             bundle = _composer(selection, blob)
-        digest = hashlib.sha256(bundle).hexdigest() if bundle is not None else None
-        details["dependencies_sha256"] = digest
 
         @contextmanager
         def fresh(**limits):
@@ -161,6 +160,35 @@ def prepared_repository(repository, commit, runtime="auto", *, profile="auto", p
                     dependencies.install(session, bundle)
                 yield session
 
+        while True:
+            if profile == "pip":
+                spec = pydeps.compatible(original) if fallback else original
+                details["requirements"] = len(spec["requirements"])
+                bundle, details["wheel_cache"] = pydeps.resolve(spec, images, refresh=refresh)
+            digest = hashlib.sha256(bundle).hexdigest() if bundle is not None else None
+            details["dependencies_sha256"] = digest
+            if fallback:
+                details["pytest_constraint"] = pydeps.COMPAT_PYTEST
+                if probe is None and marker.read_bytes() != digest.encode("ascii"):
+                    raise RuntimeError("Cached pytest bundle changed. Run preflight again")
+            if probe is None:
+                break
+            try:
+                with fresh() as session:
+                    probe(session)
+            except verification.SubtestMismatch as error:
+                if profile != "pip" or fallback or not details.get("pytest_version", "").startswith("9."):
+                    raise
+                details["pytest_retry"] = dict(version=details["pytest_version"], reason=str(error))
+                fallback = True
+                continue
+            if fallback:
+                if "pytest==" + details["pytest_version"] != pydeps.COMPAT_PYTEST:
+                    raise RuntimeError("The selected pytest compatibility version was not activated")
+                pydeps.remember_compatibility(marker, digest)
+            elif refresh and marker:
+                marker.unlink(missing_ok=True)
+            break
         yield fresh, digest
 
 
@@ -187,10 +215,11 @@ def preflighted_repository(repository, commit, runtime="auto", *, profile="auto"
         if planner is not None:
             targeted = planner(directory, selection, blob).targeted
 
+    def probe(session):
+        check(session, details, postgres=postgres, targeted=targeted)
+
     with prepared_repository(repository, commit, runtime, profile=profile, postgres=postgres,
-                             details=details, refresh=refresh, on_tree=prepare_tests) as (fresh, _):
-        with fresh() as probe:
-            check(probe, details, postgres=postgres, targeted=targeted)
+                             details=details, refresh=refresh, on_tree=prepare_tests, probe=probe) as (fresh, _):
         yield fresh
 
 

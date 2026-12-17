@@ -10,7 +10,7 @@ import tomllib
 from pathlib import Path
 from tempfile import mkdtemp
 
-from engineering import environment, plan as planning, repair, review, runner, verify
+from engineering import environment, plan as planning, repair, reproduction, review, runner, verify
 from engineering.providers import Provider, select_model
 from engineering.sandbox import IMAGES
 
@@ -88,13 +88,18 @@ async def execute(provider: Provider, args, requested, runs=RUNS, *, effort=None
     report["preflight"] = details
     started = False
     reviewer = None
+    source = None
 
     def planner(tree, selection, blob):
-        nonlocal reviewer
+        nonlocal reviewer, source
         if args.auto_plan:
             args.plan = planning.from_tree(args, tree, selection, blob, args.evaluation)
+            if (selection.runtime == "python" and args.expected_failure is None
+                    and args.evaluation.get("python_example") is not None):
+                source, _ = reproduction.example(args.evaluation, args.plan.sources)
         args.plan.check_target(args.repo, args.commit, selection.runtime)
-        planning.save(args.plan, directory / "plan.json")
+        if source is None:
+            planning.save(args.plan, directory / "plan.json")
         if args.review:
             reviewer = partial(review.review, tree=tree, model=args.review_model,
                                effort=args.review_effort or "medium", journal=journal)
@@ -108,11 +113,15 @@ async def execute(provider: Provider, args, requested, runs=RUNS, *, effort=None
             (directory / "task.txt").write_text(args.task, encoding="utf-8")
             with runner.preflighted_repository(args.repo, args.commit, args.runtime,
                                                planner=planner, **options) as fresh:
+                seed = None
+                if source is not None:
+                    args.plan, seed = reproduction.capture(fresh, args.plan, source, directory)
+                    planning.save(args.plan, directory / "plan.json")
                 started = True
                 report.update(runtime=details["runtime"], deps=details["profile"])
                 verdict = await repair.run(provider, args.task, args.plan, fresh, directory, report,
                                            repairs=args.repairs, use_cache=not args.no_cache,
-                                           reviewer=reviewer, journal=journal)
+                                           reviewer=reviewer, journal=journal, seed=seed)
             stop = report["stop_reason"]
             if not verdict["verified"]:
                 raise RunStopped(stop, f"Verification stopped ({stop}): {verdict['reason']}")
