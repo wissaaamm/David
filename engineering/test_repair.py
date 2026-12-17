@@ -150,6 +150,66 @@ class RepairTests(unittest.IsolatedAsyncioTestCase):
 
 @unittest.skipUnless(os.getenv("DAVID_DOCKER_TEST") == "1", "requires local Docker")
 class RepairDockerTests(unittest.TestCase):
+    def test_review_catches_type_change_then_reverify_and_approve(self):
+        from engineering.test_review import APPROVAL, FINDING, REQUEST
+
+        provider = AsyncMock()
+        provider.list_models.return_value = [Model("small-low", "Small", "low")]
+        finding = dict(FINDING, path="src/calc.py", problem="Changed the integer type",
+                       recommendation="Keep value an integer")
+
+        async def solve(model, task, call):
+            self.assertEqual(model, "small-low")
+            if provider.run.await_count == 1:
+                call("edit_file", dict(path="tests/test_calc_regression.py",
+                                       content="from calc import value\ndef test_bug(): assert value == 2\n"))
+                old, new = "3", "2.0"
+            else:
+                self.assertIn("Keep value an integer", task)
+                self.assertIn("+value = 2.0", call("get_diff", {}))
+                old, new = "2.0", "2"
+            call("edit_file", dict(path="src/calc.py", expected=f"value = {old}\n", content=f"value = {new}\n"))
+            return ModelResult("done", 2, 50, 10)
+
+        provider.run.side_effect = solve
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sha = write_tree(root, FILES)
+            with patch.object(runner, "checkout", return_value=nullcontext(root)) as checkout, \
+                 patch("engineering.providers.agy.connect") as connect, \
+                 patch("engineering.review.shutil.which", return_value="codex"), \
+                 patch("engineering.review.Codex") as reviewer, \
+                 patch.object(agent, "execute", partial(agent.execute, runs=root/"runs")), \
+                 patch.object(verify, "verification_slot", partial(verify.verification_slot, root=root)), \
+                 patch("builtins.print"):
+                connect.return_value.__aenter__.return_value = provider
+                reviewer.return_value.model = "strong"
+                reviewer.return_value.usage = {"input_tokens": 100}
+                reviewer.return_value.ask.side_effect = [dict(REQUEST, findings=[finding]), APPROVAL]
+                asyncio.run(agent.main(["--provider", "agy", "--model", "small", "--effort", "low",
+                                        "--repo", "org/repo", "--commit", sha, "--auto-plan",
+                                        "--task", "src/calc.py returns 3 instead of 2.",
+                                        "--repairs", "1", "--review", "--review-model", "strong",
+                                        "--review-effort", "high"]))
+            checkout.assert_called_once()
+            provider.list_models.assert_awaited_once()
+            self.assertEqual(reviewer.call_count, 2)
+            for call in reviewer.call_args_list:
+                self.assertEqual(call.args, ("codex", None, "strong"))
+                self.assertEqual(call.kwargs, {"effort": "high"})
+            run = next((root / "runs").iterdir())
+            for n, decision in enumerate(("REQUEST_CHANGES", "APPROVE"), 1):
+                work = run / f"attempt-{n}"
+                verdict = json.loads((work / "verification.json").read_text())
+                review = json.loads((work / "review.json").read_text())
+                self.assertTrue(verdict["verified"])
+                self.assertEqual(review["decision"], decision)
+                self.assertEqual(review["patch_sha256"], verdict["patch_sha256"])
+                self.assertFalse(verdict["stages"][0]["before"].get("cached"))
+            self.assertTrue(verdict["stages"][1]["before"]["cached"])
+            self.assertEqual(json.loads((run / "review.json").read_text()), review)
+            self.assertNotIn(b"2.0", (run / "changes.patch").read_bytes())
+
     def test_wrong_fix_then_existing_regression_then_verified(self):
         provider = AsyncMock()
         provider.list_models.return_value = [Model("small-low", "Small", "low")]

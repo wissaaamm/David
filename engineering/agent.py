@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+from functools import partial
 import json
 import subprocess
 import sys
@@ -67,12 +68,17 @@ async def execute(provider: Provider, args, requested, runs=RUNS, *, effort=None
         details = {}
     report["preflight"] = details
     started = False
+    reviewer = None
 
     def planner(tree, selection, blob):
+        nonlocal reviewer
         if args.auto_plan:
             args.plan = planning.from_tree(args, tree, selection, blob, args.evaluation)
         args.plan.check_target(args.repo, args.commit, selection.runtime)
         planning.save(args.plan, directory / "plan.json")
+        if args.review:
+            reviewer = partial(review.review, tree=tree, model=args.review_model,
+                               effort=args.review_effort or "medium")
         return args.plan
 
     planned = getattr(args, "auto_plan", False) or getattr(args, "plan", None) is not None
@@ -86,9 +92,11 @@ async def execute(provider: Provider, args, requested, runs=RUNS, *, effort=None
                 started = True
                 report.update(runtime=details["runtime"], deps=details["profile"])
                 verdict = await repair.run(provider, args.task, args.plan, fresh, directory, report,
-                                           repairs=args.repairs, use_cache=not args.no_cache)
+                                           repairs=args.repairs, use_cache=not args.no_cache, reviewer=reviewer)
             if not verdict["verified"]:
                 raise RuntimeError(f"Verification stopped ({report['stop_reason']}): {verdict['reason']}")
+            if args.review and report.get("review_decision") != "APPROVE":
+                raise RuntimeError(f"Review stopped ({report['stop_reason']}): {report.get('review_decision')}")
         else:
             with runner.agent_session(args.repo, args.commit, args.runtime, **options) as agent:
                 started = True
@@ -101,7 +109,7 @@ async def execute(provider: Provider, args, requested, runs=RUNS, *, effort=None
     finally:
         report.update(runtime=details.get("runtime", args.runtime), deps=details.get("profile", args.deps))
         (directory / "result.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
-    print(report.get("verification_status", report["status"]))
+    print(report.get("review_decision") or report.get("verification_status", report["status"]))
     return directory
 
 
@@ -127,8 +135,8 @@ async def main(argv=None):
     parser.add_argument("--expected-failure", help="Original failure fragment for automatic planning")
     parser.add_argument("--no-cache", action="store_true", help="Bypass verification baseline reuse")
     parser.add_argument("--repairs", type=int, choices=range(repair.MAX_REPAIRS + 1),
-                        help="Maximum extra model attempts after failed verification (default 2)")
-    parser.add_argument("--review", action="store_true", help="Independently review a verified patch with Codex")
+                        help="Extra attempts shared by verification failures and review requests (default 2)")
+    parser.add_argument("--review", action="store_true", help="Review verified patches and repair blocking findings")
     parser.add_argument("--review-model", help="Codex reviewer model, defaults to your Codex model")
     parser.add_argument("--review-effort", choices=review.EFFORTS, help="Reviewer reasoning effort (default medium)")
     args = parser.parse_args(argv)
@@ -171,11 +179,7 @@ async def main(argv=None):
             raise RuntimeError("Install engineering/requirements.txt in the active Python environment.") from error
 
         async with connect() as provider:
-            directory = await execute(provider, args, requested, effort=effort)
-        if args.review:
-            result = review.review(directory, model=args.review_model, effort=args.review_effort or "medium")
-            if not result["approved"]:
-                raise SystemExit(1)
+            await execute(provider, args, requested, effort=effort)
     except (ImportError, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         parser.exit(1, f"Engineering failed: {error or type(error).__name__}\n")
 

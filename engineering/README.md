@@ -300,8 +300,9 @@ Generated plans are bound to the repository, commit and runtime.
 ## Automatic repairs
 
 Engineering runs with `--issue`, `--auto-plan` or `--verify-plan` allow
-**two additional model attempts by default**. Each attempt can use model
-quota up to the per-attempt limits above. Set `--repairs 0` to verify just
+**two additional engineering attempts by default**. Verification failures
+and blocking review findings share this budget. Each attempt can use model
+quota up to the per-attempt limits above. Set `--repairs 0` to check just
 the first proposal, or `--repairs 1` to permit one correction. Plain tasks
 without a plan and standalone patch verification never request repairs.
 
@@ -318,9 +319,9 @@ image IDs, dependency bundle and verification plan for the entire run.
 Each repair starts a new model session and an isolated workspace. David
 replays the preceding patch before the model starts. The exported diff
 always covers all changes from the original. The prompt includes the
-original assignment, file restrictions, failed stage and up to 2,000
-characters of untrusted diagnostic output. The model can inspect the
-applied changes with `get_diff`.
+original assignment and file restrictions. Verification failures include
+the failed stage and up to 2,000 characters of untrusted diagnostic output.
+The model can inspect the applied changes with `get_diff`.
 
 - A failed fix, new regression or newly failing quality check can trigger
   a repair. Once the test reproduces the expected failure, changing that
@@ -336,13 +337,14 @@ applied changes with `get_diff`.
   Only original suite and quality baselines can come from the cache.
 
 Each planned run keeps the original assignment in `task.txt`, the plan in
-`plan.json` and each proposal
-in `attempt-1/`, `attempt-2/` and so on. Each attempt has its own
+`plan.json` and each proposal in `attempt-1/`, `attempt-2/` and so on.
+Each attempt has its own
 `result.json`, `verification.json` and, when export succeeded, `changes.patch`.
 The root patch and verdict reflect the last attempt. Root `result.json`
 includes the last model result, `verification_status`, `stop_reason`, an
-`attempts` list and `total_usage` summed over reported usage. Only a
-`VERIFIED` verdict counts as success for a planned run.
+`attempts` list and `total_usage` summed over reported engineering usage.
+A planned run requires a `VERIFIED` verdict. Enabling `--review` also
+requires approval of the final patch.
 
 ## Independent verification
 
@@ -425,13 +427,13 @@ run directory. To review a previously verified patch once, run
 & $python -B -m engineering.review --run $run --effort medium
 ```
 
-To review automatically after a successful engineering run, add
-`--review`. The engineering provider closes before David starts the
-independent Codex session. To choose the reviewer separately, set
+To review every verified proposal and repair blocking findings, add
+`--review`. The engineering session and its sandbox close before each
+independent Codex session starts. To choose the reviewer separately, set
 `$reviewModel` to a Codex model available to your account.
 
 ```powershell
-& $python -B -m engineering.agent --repo $repo --issue $number --review `
+& $python -B -m engineering.agent --repo $repo --issue $number --review --repairs 1 `
     --review-model $reviewModel --review-effort high
 ```
 
@@ -448,9 +450,10 @@ Review needs the engineering run's `result.json`, `task.txt`, `plan.json`,
 Do not supply run directories downloaded from third parties. Runs created
 before assignment saving need their original task restored in `task.txt`.
 
-David fetches the same public commit and sends the assignment, full patch,
-test counts, original source or excerpts, and relevant test and contribution
-guidance when available. Use public data only. The original model's summary
+David reads the pinned Git tree, fetching it again only for standalone
+review. It sends the assignment, full patch, test counts, original source
+or excerpts, and relevant test and contribution guidance when available.
+Use public data only. The original model's summary
 and raw logs are excluded. The reviewer has a temporary read-only session
 with shell tools, hooks, apps, plugins, multi-agent work and web search
 disabled. The timeout is 240 seconds. Patches over 48,000 bytes or evidence
@@ -464,9 +467,30 @@ indicates a file-wide finding. An existing review blocks repeat spending.
 
 | Decision | Meaning |
 | --- | --- |
-| `APPROVE` | Technical review passed. Advisory findings may remain. |
-| `REQUEST_CHANGES` | At least one blocking defect needs correction. |
-| `NEEDS_HUMAN_REVIEW` | The reviewer found material uncertainty. |
+| `APPROVE` | Stop successfully. Advisory findings may remain. |
+| `REQUEST_CHANGES` | Repair blocking defects if scope and budget allow. |
+| `NEEDS_HUMAN_REVIEW` | Stop for human judgment without another model attempt. |
+
+Use `engineering.agent --review` to act on review feedback. Standalone
+review never starts the engineer. With the default budget, a run can use up to
+three engineering attempts and three Codex reviews. Use `--review --repairs 0`
+for at most one of each.
+
+The engineer receives up to six blocking findings as untrusted JSON with
+file, line, problem and recommendation. Each problem and recommendation
+is clipped to 400 characters. The proven regression stays locked. If all
+blocking findings concern that test, David stops with `review_test_locked`.
+If a repair fails verification, the next eligible retry keeps the earlier
+findings alongside the failure details. Each changed proposal must pass
+verification before a new reviewer sees it. The reviewer receives no
+earlier decisions or feedback.
+
+Each reviewed attempt retains its own `review.json`. The run directory
+only gets a copy for the final attempt. Check `result.json` for per-attempt
+`review_decision` and `review_usage`, plus `total_review_usage` across
+completed reviews. A pending request at the budget limit stops with
+`repair_limit`. A reviewer error stops with `review_blocked` and preserves
+the verification evidence for a later standalone review.
 
 With review enabled, only approval returns exit code zero. A missing or
 invalid response cannot approve a patch. Review leaves the patch and test

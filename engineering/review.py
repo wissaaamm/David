@@ -1,7 +1,8 @@
-"""Independently review the final, verified patch from one David engineering run."""
+"""Independently review one verified engineering patch."""
 
 import argparse
 from collections import Counter
+from contextlib import nullcontext
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -100,7 +101,8 @@ def _evidence(directory):
         verdict = json.loads(_read(directory, "verification.json", 16_000_000))
         plan = verification.Plan(**json.loads(_read(directory, "plan.json", 256_000)))
         _require(verdict["verified"] is True and verdict["status"] == result["verification_status"] == "VERIFIED"
-                 and result["stop_reason"] == "verified", "Review requires a VERIFIED engineering run")
+                 and result["stop_reason"] in ("verified", "review_blocked"),
+                 "Review requires a VERIFIED engineering run")
         _require(verdict["patch_sha256"] == result["patch_sha256"] == digest,
                  "Patch does not match verification")
         env = verdict["environment"]
@@ -134,10 +136,10 @@ def _hunks(diff, plan):
     return hunks
 
 
-def _context(evidence, plan, hunks):
+def _context(evidence, plan, hunks, tree=None):
     """Only read regular blobs from the verified commit. Never check out or run project code."""
     repo, commit = evidence["repository"], evidence["commit"]
-    with runner.checkout(repo, commit) as tree:
+    with (runner.checkout(repo, commit) if tree is None else nullcontext(tree)) as tree:
         files = runner.tree_entries(tree, commit, recursive=True)
         _, blob = runner.inspect_tree(tree, commit, repo, evidence["runtime"], "none")
         originals = {}
@@ -181,7 +183,7 @@ def validate_decision(response, hunks):
     _require(blocking == (response["decision"] == "REQUEST_CHANGES"), "Inconsistent review decision")
 
 
-def review(directory, *, model=None, effort="medium"):
+def review(directory, *, model=None, effort="medium", tree=None):
     output = directory / "review.json"
     _require(not output.exists(), "This run already has a review.json")
     evidence, plan = _evidence(directory)
@@ -191,7 +193,7 @@ def review(directory, *, model=None, effort="medium"):
     reviewer = Codex(executable, None, model, effort=effort)
     _require(isinstance(reviewer.model, str) and re.fullmatch(r"[A-Za-z0-9][\w.-]*", reviewer.model),
              "Choose a Codex reviewer model with --model or in your Codex configuration")
-    context = _context(evidence, plan, hunks)
+    context = _context(evidence, plan, hunks, tree)
     serialized = json.dumps(context, ensure_ascii=False).encode()
     _require(len(serialized) <= 110_000, "Review input exceeds 110 KB")
     print(f"Reviewing {evidence['repository']} with Codex / {reviewer.model} / {effort}", flush=True)
