@@ -99,22 +99,20 @@ Desktop in Linux container mode and locally built images.
 
 ## Verification
 
-Use explicit test modules so the discovery and evaluation suites run too.
-The first invocation runs offline unit tests. Set the environment variable
-to include disposable Docker integration tests.
+Run from the repository root. Python discovers all suites under `tests/`.
+Set the environment variable to include disposable Docker integration tests.
 
 ```powershell
 $python = '.\.venv\Scripts\python.exe'
-$tests = 'discovery.test_contributor_resume', 'evaluate.test_evaluate_repos', 'engineering.test_sandbox', 'engineering.test_tools', 'engineering.test_postgres', 'engineering.test_agent', 'engineering.test_verification', 'engineering.test_environment', 'engineering.test_plan', 'engineering.test_repair', 'engineering.test_review', 'orchestration.test_pipeline'
-& $python -B -m unittest @tests
+& $python -B -m unittest
 $env:DAVID_DOCKER_TEST = '1'
-& $python -B -m unittest @tests
+& $python -B -m unittest
 ```
 
 The separate Laravel baseline downloads public source and Composer packages.
 
 ```powershell
-py -B -m engineering.reproduce_laravel_54401
+py -B -m tests.benchmarks.reproduce_laravel_54401
 ```
 
 **Exit 0 means the bug reproduced.** At Laravel commit

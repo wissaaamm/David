@@ -11,9 +11,9 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from engineering import agent, repair, review, runner, verification, verify
 from engineering.providers import Model, ModelResult
-from engineering.test_environment import write_tree
-from engineering.test_verification import PATCH, PLAN
 from evaluate.inspection import Codex
+from tests.test_environment import write_tree
+from tests.test_verification import PATCH, PLAN
 
 
 read_context = review._context

@@ -271,7 +271,7 @@ class EnvironmentDockerTests(unittest.TestCase):
             self.assertEqual(details["runtime"], "php")
 
     def test_automatic_verification_uses_preflight_bundle(self):
-        from engineering.test_verification import PLAN, PATCH
+        from tests.test_verification import PLAN, PATCH
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             sha = write_tree(root, {

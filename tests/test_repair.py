@@ -11,9 +11,9 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from engineering import agent, repair, runner, verification, verify
 from engineering.providers import Model, ModelResult
-from engineering.test_environment import write_tree
-from engineering.test_plan import FILES
-from engineering.test_verification import PATCH, PLAN
+from tests.test_environment import write_tree
+from tests.test_plan import FILES
+from tests.test_verification import PATCH, PLAN
 
 
 def proposal(n):
@@ -151,7 +151,7 @@ class RepairTests(unittest.IsolatedAsyncioTestCase):
 @unittest.skipUnless(os.getenv("DAVID_DOCKER_TEST") == "1", "requires local Docker")
 class RepairDockerTests(unittest.TestCase):
     def test_review_catches_type_change_then_reverify_and_approve(self):
-        from engineering.test_review import APPROVAL, FINDING, REQUEST
+        from tests.test_review import APPROVAL, FINDING, REQUEST
 
         provider = AsyncMock()
         provider.list_models.return_value = [Model("small-low", "Small", "low")]

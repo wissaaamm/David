@@ -1,12 +1,9 @@
+/.venv/
+__pycache__/
+/engineering.local.toml
 repos.md
 contributers.md
-/workspace/evaluation/
-/workspace/contributor-discovery/
-/workspace/repositories/
-/workspace/reproductions/
-/.venv/
-/engineering.local.toml
-/workspace/engineering/
-/workspace/orchestration/
-/__pycache__/
-*/__pycache__/*
+
+# Local runs, databases, dependency caches and temporary checkouts.
+/workspace/*
+!/workspace/docker/

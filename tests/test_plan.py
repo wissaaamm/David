@@ -10,8 +10,8 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from engineering import agent, plan, reproduction, runner, verify
 from engineering.providers import Model, ModelResult
-from engineering.test_environment import write_tree
 from evaluate.evaluate_repos import open_state, store_evaluation
+from tests.test_environment import write_tree
 
 
 SHA = "1" * 40
@@ -208,7 +208,7 @@ class PlanTests(unittest.TestCase):
 
     @unittest.skipUnless(os.getenv("DAVID_DOCKER_TEST") == "1", "requires local Docker")
     def test_issue_to_verified_patch(self):
-        from engineering.test_review import APPROVAL
+        from tests.test_review import APPROVAL
 
         async def solve(model, task, call):
             self.assertIn("tests/test_calc_regression.py", task)

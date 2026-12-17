@@ -8,7 +8,8 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from engineering import postgres, reproduce_laravel_54401 as laravel, sandbox
+from engineering import postgres, sandbox
+from tests.benchmarks import reproduce_laravel_54401 as laravel
 
 
 class PostgresTests(unittest.TestCase):

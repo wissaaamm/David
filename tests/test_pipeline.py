@@ -12,12 +12,12 @@ import david
 from discovery.find_repos import read_repo_flags
 from engineering import agent, review, runner, verify
 from engineering.providers import Model, ModelResult
-from engineering.test_environment import write_tree
-from engineering.test_plan import FILES, REPORT, SHA
-from engineering.test_review import APPROVAL, FINDING, REQUEST, evidence
 from evaluate import evaluate_repos as evaluation
-from evaluate.test_evaluate_repos import ISSUE, METADATA, report as inspected
 from orchestration.state import Journal, BudgetStop, state
+from tests.test_environment import write_tree
+from tests.test_evaluate_repos import ISSUE, METADATA, report as inspected
+from tests.test_plan import FILES, REPORT, SHA
+from tests.test_review import APPROVAL, FINDING, REQUEST, evidence
 
 
 READY = dict(REPORT, confidence="high", fix_size="small")

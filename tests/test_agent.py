@@ -17,7 +17,7 @@ from engineering.providers import Model, ModelResult, select_model
 
 class PythonBenchmarkTests(unittest.TestCase):
     def test_missing_regression_rejected_before_docker(self):
-        from engineering import benchmark_python
+        from tests.benchmarks import benchmark_python
 
         with patch.object(benchmark_python, "fixture") as fixture:
             with self.assertRaisesRegex(ValueError, "regression"):
@@ -28,7 +28,7 @@ class PythonBenchmarkTests(unittest.TestCase):
 
     @unittest.skipUnless(os.getenv("DAVID_DOCKER_TEST") == "1", "requires local Docker")
     def test_replay_rejects_fix_specific_to_example(self):
-        from engineering import benchmark_python
+        from tests.benchmarks import benchmark_python
         from engineering.tools import AgentTools
 
         with benchmark_python.fixture() as session:
