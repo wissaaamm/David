@@ -3,6 +3,7 @@
 from contextlib import closing
 from datetime import datetime, timezone
 import json
+import logging
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt
@@ -121,6 +122,10 @@ class Target(Journal):
             super().outcome(status, detail)
 
     def end(self, status, reason):
+        if status == "EXHAUSTED" and self.db.execute(
+            "SELECT 1 FROM events WHERE run=? AND stage='warning' LIMIT 1", (self.run_id,)
+        ).fetchone():
+            reason = "Queue exhausted with discovery warnings. See the activity log"
         self.event(status.lower(), reason)
         self.db.execute("UPDATE runs SET status=?,reason=?,ended=unixepoch() WHERE id=?",
                         (status, reason, self.run_id))
@@ -133,8 +138,14 @@ class Target(Journal):
         self.db.execute("UPDATE runs SET expansion=? WHERE id=?", (json.dumps(self.expansion), self.run_id))
 
     def can_expand(self):
+        if not self.expansion.get("initial"):
+            return self.args.discover_repos or self.args.discover_contributors
         return (self.args.discover_repos and self.expansion.get("round", 0) < self.args.rounds
                 and bool(self.expansion.get("seeds")))
+
+    def warn(self, message):
+        self.event("warning", message[:300])
+        logging.warning("%s", message[:300])
 
 
 def seed_names(root):
@@ -159,7 +170,7 @@ def scan(root, client, journal, priority=()):
         qualified, checked, _ = contributors.find_contributors(
             lambda: client, root / "repos.md", seed_names(root), datetime.now(timezone.utc).date(),
             args.days, args.min_repos, args.checks, db, args.scan_size,
-            min_merges=args.min_merges, priority=priority)
+            min_merges=args.min_merges, priority=priority, warn=journal.warn)
         added = contributors.append_contributors(root / "data/contributers.md", qualified)
     journal.event("discovery", f"Checked {checked} contributors and added {len(added)}")
     return added
@@ -181,7 +192,8 @@ def expand(root, client, journal):
         if "batch" not in progress:
             journal.event("discovery", f"Finding repositories · round {number}")
             seeds = progress["seeds"][:args.checks]
-            links, _ = repos.discover(client, seeds, datetime.now(timezone.utc).date(), 180, 90, 10, 5)
+            links, _ = repos.discover(client, seeds, datetime.now(timezone.utc).date(), 180, 90, 10, 5,
+                                      warn=journal.warn)
             known = {name.lower() for name in flags(root)}
             batch = [url for url in links if url.removeprefix("https://github.com/").lower() not in known]
             journal.save_expansion(batch=batch, previous=sorted(seed_names(root)))

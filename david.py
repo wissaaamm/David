@@ -181,7 +181,7 @@ async def process(root, args, journal, *, items=None, github=None):
 
 
 async def run_target(root, db, config, *, resume=None, control=lambda: "", started=None):
-    from orchestration.runs import Target, Stopped, approved, expand, flags, initial_scan
+    from orchestration.runs import Target, Stopped, approved, expand, flags
 
     log = Target(db, config, resume, control)
     if started:
@@ -191,7 +191,6 @@ async def run_target(root, db, config, *, resume=None, control=lambda: "", start
         client = github_client(require_auth=True)
         client.checkpoint = log.boundary
         github = GitHubEvidence(client)
-        initial_scan(root, client, log)
         while approved(db, log.run_id) < config.target_patches:
             log.boundary()
             visited = {(repo.lower(), issue) for repo, issue in db.execute("""
@@ -208,12 +207,15 @@ async def run_target(root, db, config, *, resume=None, control=lambda: "", start
 
             log.check("engineering")
             screened = dict(db.execute("SELECT lower(repo),done FROM screenings WHERE run=?", (log.run_id,)))
-            if len(screened) < config.max_repos and log.can_expand():
-                expand(root, client, log)
-                log.boundary()
             todo = [r for r, (_, done) in flags(root).items() if not done and not screened.get(r.lower())]
             if not todo:
                 if len(screened) < config.max_repos and log.can_expand():
+                    try:
+                        expand(root, client, log)
+                    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+                        # The repository batch may already be saved when its contributor scan fails.
+                        log.warn(f"Discovery stopped for this run. {error}")
+                        log.save_expansion(initial=True, seeds=[])
                     continue
                 return log.end("EXHAUSTED", "No more eligible issues or queued repositories")
             repo = todo[0]

@@ -30,6 +30,7 @@ from discovery.find_repos import (
     parse_contributors,
     positive_int,
     read_repo_flags,
+    search_batch,
 )
 
 
@@ -68,7 +69,7 @@ def open_state(path, dry_run):
 
 
 def find_contributors(get_github, repo_file, existing, today, recent_days, min_repos, max_candidates,
-                      state, max_seed_repos=None, dry_run=False, min_merges=10, priority=()):
+                      state, max_seed_repos=None, dry_run=False, min_merges=10, priority=(), warn=None):
     start = today - timedelta(days=recent_days - 1)
     repos = read_repo_flags(repo_file)
     window = (today.isoformat(), recent_days)
@@ -89,7 +90,10 @@ def find_contributors(get_github, repo_file, existing, today, recent_days, min_r
         authors = {repo.lower(): defaultdict(set) for repo in batch}
         scopes = " ".join(f"repo:{repo}" for repo in batch)
         logging.info("Scanning seed repositories %d to %d of %d.", offset + 1, offset + len(batch), len(unscanned))
-        for pr in get_github().search_prs(f"{scopes} is:merged", "merged", start, today):
+        results = search_batch(get_github(), f"{scopes} is:merged", "merged", start, today, warn)
+        if results is None:
+            continue  # Keep the batch unchecked for a later scan.
+        for pr in results:
             login = outside_author(pr)
             repo = pr["repository_url"].removeprefix(REPO_PREFIX).lower()
             if login and repo in authors:
@@ -124,12 +128,17 @@ def find_contributors(get_github, repo_file, existing, today, recent_days, min_r
         key=lambda login: (-seed_repos[login], -seed_merges[login], login),
     )
     selected = candidates[:max_candidates]
+    checked = 0
     for index, login in enumerate(selected, 1):
         if index == 1 or index % 10 == 0:
             logging.info("Checking contributor %d of %d.", index, len(selected))
         contributed_to = set()
         merged = set()
-        for pr in get_github().search_prs(f"author:{login} is:merged", "merged", start, today):
+        results = search_batch(get_github(), f"author:{login} is:merged", "merged", start, today, warn)
+        if results is None:
+            continue  # A failed search is not a negative eligibility decision.
+        checked += 1
+        for pr in results:
             if (outside_author(pr) or "").lower() == login and pr["repository_url"].startswith(REPO_PREFIX):
                 contributed_to.add(pr["repository_url"].removeprefix(REPO_PREFIX).lower())
                 merged.add(pr["id"])
@@ -140,7 +149,7 @@ def find_contributors(get_github, repo_file, existing, today, recent_days, min_r
                               (*window, login, len(contributed_to), len(merged)))
         if qualified:
             qualifying.append(login)
-    return qualifying, len(selected), len(candidates)
+    return qualifying, checked, len(candidates)
 
 
 def append_contributors(path, usernames):

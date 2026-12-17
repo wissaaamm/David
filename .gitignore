@@ -1,8 +1,13 @@
 /.venv/
 __pycache__/
 /engineering.local.toml
+.env
+.env.local
+
+# Local repository queues and seed lists. Generated reports stay in data/.
 repos.md
 contributers.md
+contributors.md
 
 # Local runs, databases, dependency caches and temporary checkouts.
 /workspace/*

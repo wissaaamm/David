@@ -17,6 +17,7 @@ from evaluate import evaluate_repos as evaluation
 from orchestration.runs import Options, Target, expand, usage
 from orchestration.state import state
 from tests.test_contributor_resume import merge
+from tests.test_evaluate_repos import report
 from tests.test_pipeline import READY, SHA, USAGE
 
 
@@ -37,7 +38,7 @@ class DashboardTests(unittest.TestCase):
         directory.mkdir(parents=True, exist_ok=True)
         with closing(evaluation.open_state(directory / "state.sqlite3")) as db, db:
             for name in names:
-                evaluation.store_evaluation(db, "org/" + name, True, "", [READY])
+                evaluation.store_evaluation(db, "org/" + name, True, "", [READY | report()])
 
     def run_for(self, **kwargs):
         config = Options(discover_repos=False, discover_contributors=False, **kwargs)
@@ -104,6 +105,45 @@ class DashboardTests(unittest.TestCase):
                 self.assertEqual(asyncio.run(david.run_target(self.root, db, config)), "EXHAUSTED")
             discover.assert_called_once()
         self.engineer.assert_not_called()
+
+    def test_existing_queue_before_discovery_even_after_skipped_issue(self):
+        self.add("taken")
+        self.eligible.side_effect = ["assigned", None]
+        repos.write_links(self.repo_file, ["https://github.com/org/first", "https://github.com/org/second"])
+        with patch.object(david, "Screener"), patch.object(repos, "discover") as discover, \
+                patch.object(evaluation, "evaluate_repository", side_effect=[
+                    ("no bugs", []), ("ready", [READY | report()])]) as screen, state(self.path) as db:
+            self.assertEqual(asyncio.run(david.run_target(self.root, db, Options())), "COMPLETED")
+        self.assertEqual([call.args[0] for call in screen.call_args_list], ["org/first", "org/second"])
+        self.assertEqual(self.engineer.await_args.args[2], "org/second")
+        discover.assert_not_called()
+        self.client.search_prs.assert_not_called()
+
+    def test_failed_post_scan_keeps_new_repository_available_for_engineering(self):
+        with patch.object(david, "Screener"), patch.object(repos, "discover",
+                return_value=(["https://github.com/org/new"], 1)), patch.object(
+                evaluation, "evaluate_repository", return_value=("ready", [READY | report()])), \
+                state(self.path) as db, self.assertLogs(level="WARNING"):
+            self.client.search_prs.side_effect = repos.GitHubUnavailable("rate limited")
+            self.assertEqual(asyncio.run(david.run_target(self.root, db, Options())), "COMPLETED")
+        self.assertEqual(repos.read_repo_flags(self.repo_file)["org/new"], (False, True))
+        self.engineer.assert_awaited_once()
+        events = data.snapshot(self.root)["runs"][0]["events"]
+        self.assertTrue(any(ev["stage"] == "warning" and "rate limited" in ev["message"] for ev in events))
+
+    def test_expansion_error_is_visible_and_does_not_loop(self):
+        with patch.object(repos, "discover", side_effect=OSError("offline")) as discover, \
+                state(self.path) as db, self.assertLogs(level="WARNING"):
+            self.assertEqual(asyncio.run(david.run_target(self.root, db, Options())), "EXHAUSTED")
+            self.assertIn("warnings", data.history(db)[0][0]["reason"])
+        discover.assert_called_once()
+        self.engineer.assert_not_called()
+
+    def test_discovery_never_swallows_stop(self):
+        from orchestration.runs import Stopped
+
+        with patch.object(repos, "discover", side_effect=Stopped("stop")), state(self.path) as db:
+            self.assertEqual(asyncio.run(david.run_target(self.root, db, Options())), "STOPPED")
 
     def test_stop_at_next_checkpoint(self):
         self.add("one", "two")

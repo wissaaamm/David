@@ -30,6 +30,7 @@ API = "https://api.github.com"
 REPO_PREFIX = f"{API}/repos/"
 OUTSIDE_ASSOCIATIONS = {"NONE", "FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR", "CONTRIBUTOR"}
 REPOSITORIES_PER_SEARCH = 8
+MAX_SEARCH_SPLITS = 16
 GITHUB_LOGIN = re.compile(r"[a-zA-Z\d](?:[a-zA-Z\d-]{0,37}[a-zA-Z\d])?", re.ASCII)
 REPO_LINK = re.compile(r"https://github\.com/([a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+)/?")
 PR_SEARCH = """
@@ -128,6 +129,18 @@ def mark_repos(path, repos, *, contributors_checked=False, processed=False):
         write_repo_flags(path, flags)
 
 
+class GitHubUnavailable(OSError):
+    """A shared access or rate limit failure. Don't retry once per contributor."""
+
+
+class SearchError(OSError):
+    """A search failed without providing a complete result."""
+
+
+class SearchLimit(SearchError):
+    """A smaller date range might succeed."""
+
+
 class GitHub:
     checkpoint = None
 
@@ -181,7 +194,8 @@ class GitHub:
                     pass
                 finally:
                     exc.close()
-                failure = OSError(f"GitHub API returned {exc.code}: {message}")
+                kind = GitHubUnavailable if exc.code in (401, 403, 429) else OSError
+                failure = kind(f"GitHub API returned {exc.code}: {message}")
                 if attempt == 2:
                     raise failure from exc
                 if exc.code in {403, 429} and exc.headers.get("Retry-After"):
@@ -208,42 +222,57 @@ class GitHub:
                 time.sleep(2**attempt)
 
     def search_prs(self, qualifiers, date_field, start, end):
-        query = f"is:pr is:public {qualifiers} {date_field}:{start}..{end}"
-        for page in range(1, 11):
+        """Retry expensive searches with smaller, disjoint, inclusive date ranges."""
+        windows = [(start, end)]
+        splits = 0
+        while windows:
+            first, last = windows.pop()
+            query = f"is:pr is:public {qualifiers} {date_field}:{first}..{last}"
             try:
-                result = self.get("/search/issues", q=query, sort="created", order="asc", per_page=100, page=page)
-            except OSError as exc:
-                raise OSError(f"{exc} (search page {page}: {query})") from exc
+                # A later page can fail. Don't expose this window until every page succeeds.
+                rows = list(self._search_window(query))
+            except SearchLimit as error:
+                if first >= last or splits >= MAX_SEARCH_SPLITS:
+                    raise SearchError(f"{error} ({first}..{last}, {splits} splits)") from error
+                splits += 1
+                middle = first + (last - first) // 2
+                logging.info("Splitting %s at %s (%s)", query, middle, error)
+                windows.extend([(middle + timedelta(days=1), last), (first, middle)])
+                continue
+            yield from rows
+
+    def _search_window(self, query):
+        for page in range(1, 11):
+            result = self.get("/search/issues", q=query, sort="created", order="asc", per_page=100, page=page)
             if result["incomplete_results"] or result["total_count"] > 1000:
-                if page != 1 or start == end:
-                    raise ValueError(f"GitHub returned incomplete results for {query}")
-                midpoint = start + (end - start) // 2
-                yield from self.search_prs(qualifiers, date_field, start, midpoint)
-                yield from self.search_prs(qualifiers, date_field, midpoint + timedelta(days=1), end)
-                return
+                raise SearchLimit("GitHub returned incomplete results")
             yield from result["items"]
             if page * 100 >= result["total_count"] or not result["items"]:
                 return
 
 
 class AuthenticatedGitHub(GitHub):
-    def search_prs(self, qualifiers, date_field, start, end):
-        query = f"is:pr is:public {qualifiers} {date_field}:{start}..{end}"
+    def _search_window(self, query):
         cursor = None
+        seen = set()
         while True:
             body = json.dumps({"query": PR_SEARCH, "variables": {"filter": query, "cursor": cursor}}).encode()
             result = self.request("/graphql", body)
-            if result.get("errors"):
-                messages = "; ".join(error["message"] for error in result["errors"])
-                raise OSError(f"GitHub could not complete this PR search ({query}): {messages}")
+            errors = result.get("errors")
+            if errors:
+                # GraphQL may include partial data and repeat the same error for many nodes.
+                if all(error.get("type") == "RESOURCE_LIMITS_EXCEEDED"
+                       or "resource limits for this query exceeded" in error["message"].lower()
+                       for error in errors):
+                    raise SearchLimit("GitHub query resource limit exceeded")
+                messages = "; ".join(dict.fromkeys(error["message"] for error in errors))
+                if any(error.get("type") in ("RATE_LIMITED", "FORBIDDEN", "UNAUTHORIZED")
+                       for error in errors):
+                    raise GitHubUnavailable(messages)
+                raise SearchError(messages)
             search = result["data"]["search"]
             if search["issueCount"] > 1000:
-                if cursor is not None or start == end:
-                    raise ValueError(f"GitHub search exceeded 1,000 results for {query}")
-                midpoint = start + (end - start) // 2
-                yield from self.search_prs(qualifiers, date_field, start, midpoint)
-                yield from self.search_prs(qualifiers, date_field, midpoint + timedelta(days=1), end)
-                return
+                raise SearchLimit("GitHub search exceeded 1,000 results")
             for pr in search["nodes"]:
                 if not pr:
                     continue
@@ -263,18 +292,35 @@ class AuthenticatedGitHub(GitHub):
             if not page_info["hasNextPage"]:
                 return
             next_cursor = page_info["endCursor"]
-            if not next_cursor or next_cursor == cursor:
-                raise ValueError(f"GitHub did not advance the cursor for {query}")
+            if not next_cursor or next_cursor in seen:
+                raise SearchError("GitHub did not advance the cursor")
+            seen.add(next_cursor)
             cursor = next_cursor
 
 
-def discover(github, contributors, today, seed_days, recent_days, min_merges, min_authors):
+def search_batch(github, scope, field, start, end, warn):
+    """Isolate one failed contributor or repository batch without caching partial results."""
+    try:
+        return list(github.search_prs(scope, field, start, end))
+    except GitHubUnavailable:
+        raise
+    except (OSError, ValueError) as error:
+        if warn is None and not isinstance(error, SearchError):
+            raise
+        (warn or logging.warning)(f"Skipped {scope} ({field}) — {error}"[:300])
+        return None
+
+
+def discover(github, contributors, today, seed_days, recent_days, min_merges, min_authors, *, warn=logging.warning):
     seed_start = today - timedelta(days=seed_days - 1)
     recent_start = today - timedelta(days=recent_days - 1)
     repositories = {}
     for login in contributors:
         for status, field in (("is:merged", "merged"), ("is:closed is:unmerged", "closed")):
-            for pr in github.search_prs(f"author:{login} {status}", field, seed_start, today):
+            results = search_batch(github, f"author:{login} {status}", field, seed_start, today, warn)
+            if results is None:
+                break
+            for pr in results:
                 name = pr["repository_url"].removeprefix(REPO_PREFIX)
                 repositories[name.lower()] = name
 
@@ -286,7 +332,7 @@ def discover(github, contributors, today, seed_days, recent_days, min_merges, mi
             logging.info("Checked %d of %d repositories.", offset, len(names))
         batch = names[offset:offset + REPOSITORIES_PER_SEARCH]
         scopes = " ".join(f"repo:{repositories[name]}" for name in batch)
-        for pr in github.search_prs(f"{scopes} is:merged", "merged", recent_start, today):
+        for pr in search_batch(github, f"{scopes} is:merged", "merged", recent_start, today, warn) or ():
             name = pr["repository_url"].removeprefix(REPO_PREFIX).lower()
             if name in batch:
                 recent_prs[name].append(pr)

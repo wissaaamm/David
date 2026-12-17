@@ -28,7 +28,7 @@ flowchart TD
 ```
 
 1. **Find welcoming projects.** [Discovery](discovery/find_repos.py) traces contributors' recent PRs. By default, a project needs at least 10 merged PRs from five distinct human authors in 90 days. Projects with more distinct outside contributors rank higher.
-2. **Choose an issue.** [Evaluation](evaluate/evaluate_repos.py) checks bug reports, including unlabeled ones, against assignments, related PRs, discussions and contribution rules. Codex inspects source at a specific commit. A `READY` finding needs evidence, a likely cause and a focused test plan. The [candidate report](data/final-candidates.md) is a snapshot. The queue comes from SQLite.
+2. **Choose an issue.** [Evaluation](evaluate/evaluate_repos.py) checks bug reports, including unlabeled ones, against assignments, related PRs, discussions and contribution rules. Codex inspects source at a specific commit. A `READY` finding needs evidence, a likely cause and a focused test plan. The local candidate report is a snapshot. The queue comes from SQLite.
 3. **Plan and reproduce.** [David](david.py) rechecks availability. The [planner](engineering/plan.py) selects source files, relevant tests and a full suite. Preflight checks the environment before spending an engineering attempt. For supported Python examples, David can generate and prove the failing test itself.
 4. **Fix and verify.** The engineer works in a disposable checkout. The [verifier](engineering/verification.py) runs the regression against the original code, checks why it failed, then applies the fix and reruns tests. It compares individual results with the original suite to catch regressions.
 5. **Review and repair.** A [separate Codex session](engineering/review.py) examines the diff, source and test evidence. Blocking findings and verification failures share up to two repairs. Each revision must pass verification again. A blocked environment or an ambiguous review can stop the job early.
@@ -133,9 +133,13 @@ Sign in to the GitHub CLI (`gh`), Codex CLI and your chosen engineering provider
 docker build -t opensource-python:3.13 -f workspace/docker/Dockerfile.python workspace/docker
 ```
 
-Create `data/contributers.md` with one GitHub login per line. Keep that spelling. Discovery updates the local `repos.md` queue. Evaluation consumes Codex allowance and regenerates the tracked candidate report from local history.
+Create `data/contributers.md` with one GitHub login per line. Keep that spelling. Discovery updates the local `repos.md` queue. Evaluation consumes Codex allowance and regenerates `data/final-candidates.md` from local history. Git ignores the queue, seed list and generated reports.
 
-Target runs start with a contributor scan, then prioritize ready issues. As needed, David looks for more repositories and screens one queued project at a time. By default, it checks up to 20 repositories and 50 contributors per scan, with up to three expansion rounds after the initial scan. A new seed needs at least 10 distinct merged outside PRs across five or more public projects in 90 days. Newly discovered repositories get priority in the next scan.
+Target runs try ready issues first, then screen one queued repository at a time. David looks for new contributors and repositories only when the queue runs out and there is still budget to evaluate more projects. Each new batch goes through the same queue before another discovery round starts.
+
+By default, David checks up to 20 repositories and 50 contributors per scan, with up to three expansion rounds. A new seed needs at least 10 distinct merged outside PRs across five or more public projects in 90 days. Newly discovered repositories get priority in the next contributor scan.
+
+If GitHub rejects a PR search for exceeding query resources, David halves the date range and retries. It stops splitting at a single day or after 16 splits per search. An incomplete search produces a warning in the activity log. David skips that contributor or batch and keeps working on other candidates. Shared rate or access limits stop discovery for the run. Any queued issues still need to pass the usual GitHub eligibility checks.
 
 The dashboard and CLI use the same target engine. This example **starts a live run** aiming for ten distinct approvals. Python handles orchestration. No PR is published.
 

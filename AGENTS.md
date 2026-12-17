@@ -41,8 +41,8 @@ implementation, and review. Keep these responsibilities separate.
    Codex CLI for triage and bounded inspection of source at a pinned commit.
    Respect project restrictions on AI contributions. Skip work already covered
    by maintainers or active fixes.
-3. **Candidate selection** — [data/final-candidates.md](data/final-candidates.md)
-   is the generated, ranked report. `READY` means there is enough evidence to
+3. **Candidate selection** — `data/final-candidates.md` is the local, generated
+   ranked report. `READY` means there is enough evidence to
    attempt a focused fix. Confirm the bug by execution and recheck upstream
    eligibility separately. Other outcomes are `NEEDS_INVESTIGATION`,
    `ALREADY_ADDRESSED`, and `REJECTED`.
@@ -93,9 +93,9 @@ Desktop in Linux container mode and locally built images.
   line before discovery. `py -B -m discovery.find_repos` updates `repos.md`.
   Preview new contributors with `py -B -m discovery.find_contributers --dry-run`.
 - `py -B -m evaluate.evaluate_repos --batch-size 1` runs a live evaluation,
-  consumes model usage, updates local state, and regenerates the tracked
-  candidate report from the local database. A fresh database lacks the saved
-  history. Check the report diff before committing.
+  consumes model usage, updates local state, and regenerates the ignored
+  candidate report from the local database. Keep local discovery lists and
+  generated reports out of commits.
 - Preserve the independent `contributors_checked` and `processed` flags in
   `repos.md`. Resume data lives in `workspace/contributor-discovery/state.sqlite3`
   and `workspace/evaluation/state.sqlite3`. Keep local queues, databases,
