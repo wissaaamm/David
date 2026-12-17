@@ -118,6 +118,7 @@ def split_patch(data, plan):
 
 
 def apply_patch(session, patch):
+    """Return tools whose diff baseline predates the supplied changes."""
     if not patch:
         return
     tools = AgentTools(session)
@@ -131,6 +132,7 @@ def apply_patch(session, patch):
         raise RuntimeError("The runtime needs git or patch")
     if applied.returncode or tools.get_diff().encode() != patch:
         raise InvalidPatch("Patch did not replay exactly on the original snapshot")
+    return tools
 
 
 def junit(data):

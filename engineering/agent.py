@@ -6,11 +6,10 @@ import json
 import subprocess
 import sys
 import tomllib
-from dataclasses import asdict
 from pathlib import Path
 from tempfile import mkdtemp
 
-from engineering import environment, plan as planning, runner, verify
+from engineering import environment, plan as planning, repair, runner, verify
 from engineering.providers import Provider, select_model
 from engineering.sandbox import IMAGES
 
@@ -76,26 +75,23 @@ async def execute(provider: Provider, args, requested, runs=RUNS, *, effort=None
         planning.save(args.plan, directory / "plan.json")
         return args.plan
 
-    planning_enabled = getattr(args, "auto_plan", False) or getattr(args, "plan", None)
+    planned = getattr(args, "auto_plan", False) or getattr(args, "plan", None) is not None
+    options = dict(profile=args.deps, postgres=args.postgres, details=details,
+                   refresh=getattr(args, "refresh_deps", False))
     try:
-        with runner.agent_session(args.repo, args.commit, args.runtime,
-                                  profile=args.deps, postgres=args.postgres, details=details,
-                                  refresh=getattr(args, "refresh_deps", False),
-                                  planner=planner if planning_enabled else None) as agent:
-            task = args.task
-            if planning_enabled:
-                task += (f"\nCreate the regression in a new file {args.plan.test}. "
-                         f"Only edit these implementation files: {', '.join(args.plan.sources)}. "
-                         "Leave existing tests and test configuration unchanged. "
-                         "Observe the regression failing for the reported reason before fixing it.")
-            started = True
-            try:
-                result = await provider.run(model, task, agent.call)
-                report.update(asdict(result))
-            finally:
-                patch = agent.call("get_diff", {})
-                (directory / "changes.patch").write_bytes(patch.encode("utf-8"))
-            report["status"] = "unverified_patch" if patch else "no_changes"
+        if planned:
+            with runner.preflighted_repository(args.repo, args.commit, args.runtime,
+                                               planner=planner, **options) as fresh:
+                started = True
+                report.update(runtime=details["runtime"], deps=details["profile"])
+                verdict = await repair.run(provider, args.task, args.plan, fresh, directory, report,
+                                           repairs=args.repairs, use_cache=not args.no_cache)
+            if not verdict["verified"]:
+                raise RuntimeError(f"Verification stopped ({report['stop_reason']}): {verdict['reason']}")
+        else:
+            with runner.agent_session(args.repo, args.commit, args.runtime, **options) as agent:
+                started = True
+                await repair.propose(provider, model, args.task, agent, directory, report)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         if not started:
             report["status"] = "blocked"
@@ -104,7 +100,7 @@ async def execute(provider: Provider, args, requested, runs=RUNS, *, effort=None
     finally:
         report.update(runtime=details.get("runtime", args.runtime), deps=details.get("profile", args.deps))
         (directory / "result.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
-    print(report["status"])
+    print(report.get("verification_status", report["status"]))
     return directory
 
 
@@ -129,6 +125,8 @@ async def main(argv=None):
     plans.add_argument("--auto-plan", action="store_true", help="Generate a verification plan for --task")
     parser.add_argument("--expected-failure", help="Original failure fragment for automatic planning")
     parser.add_argument("--no-cache", action="store_true", help="Bypass verification baseline reuse")
+    parser.add_argument("--repairs", type=int, choices=range(repair.MAX_REPAIRS + 1),
+                        help="Maximum extra model attempts after failed verification (default 2)")
     args = parser.parse_args(argv)
     if args.issue is not None:
         if args.verify_plan:
@@ -141,6 +139,10 @@ async def main(argv=None):
         parser.error("Verification requires an engineering assignment")
     if args.no_cache and not (args.verify_plan or args.auto_plan):
         parser.error("--no-cache requires verification")
+    if args.repairs and not (args.verify_plan or args.auto_plan):
+        parser.error("--repairs requires verification")
+    if args.repairs is None:
+        args.repairs = repair.MAX_REPAIRS if args.verify_plan or args.auto_plan else 0
     if args.expected_failure is not None and not args.auto_plan:
         parser.error("--expected-failure requires automatic planning")
     try:
@@ -160,13 +162,8 @@ async def main(argv=None):
         except ModuleNotFoundError as error:
             raise RuntimeError("Install engineering/requirements.txt in the active Python environment.") from error
 
-        details = {}
         async with connect() as provider:
-            directory = await execute(provider, args, requested, effort=effort, details=details)
-        if (args.verify_plan or args.auto_plan) and not verify.repository(
-            args, args.plan, directory / "changes.patch", directory, expected=details
-        ):
-            raise SystemExit(1)
+            await execute(provider, args, requested, effort=effort)
     except (ImportError, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         parser.exit(1, f"Engineering failed: {error or type(error).__name__}\n")
 

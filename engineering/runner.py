@@ -175,9 +175,9 @@ def repository_session(repository, commit, runtime, *, profile=None, postgres=Fa
 
 
 @contextmanager
-def agent_session(repository, commit, runtime="auto", *, profile="auto", postgres=False,
-                  details=None, refresh=False, targeted=None, planner=None):
-    """Expose only AgentTools.call to the model, keeping setup and export trusted."""
+def preflighted_repository(repository, commit, runtime="auto", *, profile="auto", postgres=False,
+                           details=None, refresh=False, targeted=None, planner=None):
+    """Freeze the plan and environment once, then create isolated workspaces as needed."""
     from engineering.preflight import check
     if details is None:
         details = {}
@@ -191,6 +191,13 @@ def agent_session(repository, commit, runtime="auto", *, profile="auto", postgre
                              details=details, refresh=refresh, on_tree=prepare_tests) as (fresh, _):
         with fresh() as probe:
             check(probe, details, postgres=postgres, targeted=targeted)
+        yield fresh
+
+
+@contextmanager
+def agent_session(repository, commit, runtime="auto", **options):
+    """Expose only AgentTools.call to the model, keeping setup and export trusted."""
+    with preflighted_repository(repository, commit, runtime, **options) as fresh:
         with fresh() as session:
             yield AgentTools(session)
 

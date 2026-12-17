@@ -236,7 +236,7 @@ effort options with `--provider copilot --model auto`.
 ```
 
 The provider receives only the sandbox call function. Each adapter
-limits a task to 35 tool calls and 240 seconds within the sandbox
+limits each model attempt to 35 tool calls and 240 seconds within the sandbox
 lifetime. It stops on reported usage of 150,000 input or 15,000 output tokens.
 Usage events arrive after requests, so these thresholds can be exceeded.
 Individual results sent to the model are clipped at 32,000 characters.
@@ -296,6 +296,52 @@ Generated plans are bound to the repository, commit and runtime.
 - A generated plan earns at most partial coverage if full discovery omits
   a selected existing test or fails to discover the new passing regression.
   A generated plan alone establishes neither reproduction nor PR eligibility.
+
+## Automatic repairs
+
+Engineering runs with `--issue`, `--auto-plan` or `--verify-plan` allow
+**two additional model attempts by default**. Each attempt can use model
+quota up to the per-attempt limits above. Set `--repairs 0` to verify just
+the first proposal, or `--repairs 1` to permit one correction. Plain tasks
+without a plan and standalone patch verification never request repairs.
+
+```powershell
+& $python -B -m engineering.agent --repo $repo --issue $number --repairs 1
+& $python -B -m engineering.agent --repo $repo --commit $sha --task $task --auto-plan --repairs 0
+```
+
+David selects the provider, model ID and reasoning level once. Provider
+managed choices such as Copilot Auto may still route requests differently.
+Preflight runs once. The controller holds the same pinned source, Docker
+image IDs, dependency bundle and verification plan for the entire run.
+
+Each repair starts a new model session and an isolated workspace. David
+replays the preceding patch before the model starts. The exported diff
+always covers all changes from the original. The prompt includes the
+original assignment, file restrictions, failed stage and up to 2,000
+characters of untrusted diagnostic output. The model can inspect the
+applied changes with `get_diff`.
+
+- A failed fix, new regression or newly failing quality check can trigger
+  a repair. Once the test reproduces the expected failure, changing that
+  test causes rejection.
+- If the new test passes on the original from the outset, the model may
+  tighten it. An unexpected original failure, skipped test or inconsistent
+  reproduction stops the run.
+- A repeated patch, empty or rejected patch, partial verification, blocked
+  environment or provider error also stops the run. A duplicate gets a
+  `DUPLICATE` record without rerunning tests. An interrupted attempt can
+  have a `NOT_RUN` verdict and incomplete usage information.
+- A changed, eligible patch goes through independent verification again.
+  Only original suite and quality baselines can come from the cache.
+
+Each planned run keeps `plan.json` at the run root and saves each proposal
+in `attempt-1/`, `attempt-2/` and so on. Each attempt has its own
+`result.json`, `verification.json` and, when export succeeded, `changes.patch`.
+The root patch and verdict reflect the last attempt. Root `result.json`
+includes the last model result, `verification_status`, `stop_reason`, an
+`attempts` list and `total_usage` summed over reported usage. Only a
+`VERIFIED` verdict counts as success for a planned run.
 
 ## Independent verification
 
@@ -464,7 +510,7 @@ simulated model responses and require no Copilot credits.
 
 ```powershell
 $python = '.\.venv\Scripts\python.exe'
-$tests = 'discovery.test_contributor_resume', 'evaluate.test_evaluate_repos', 'engineering.test_sandbox', 'engineering.test_tools', 'engineering.test_postgres', 'engineering.test_agent', 'engineering.test_verification', 'engineering.test_environment', 'engineering.test_plan'
+$tests = 'discovery.test_contributor_resume', 'evaluate.test_evaluate_repos', 'engineering.test_sandbox', 'engineering.test_tools', 'engineering.test_postgres', 'engineering.test_agent', 'engineering.test_verification', 'engineering.test_environment', 'engineering.test_plan', 'engineering.test_repair'
 & $python -B -m unittest @tests
 $env:DAVID_DOCKER_TEST = '1'
 & $python -B -m unittest @tests
