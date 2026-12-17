@@ -9,7 +9,7 @@ import tomllib
 from pathlib import Path
 from tempfile import mkdtemp
 
-from engineering import environment, plan as planning, repair, runner, verify
+from engineering import environment, plan as planning, repair, review, runner, verify
 from engineering.providers import Provider, select_model
 from engineering.sandbox import IMAGES
 
@@ -80,6 +80,7 @@ async def execute(provider: Provider, args, requested, runs=RUNS, *, effort=None
                    refresh=getattr(args, "refresh_deps", False))
     try:
         if planned:
+            (directory / "task.txt").write_text(args.task, encoding="utf-8")
             with runner.preflighted_repository(args.repo, args.commit, args.runtime,
                                                planner=planner, **options) as fresh:
                 started = True
@@ -127,6 +128,9 @@ async def main(argv=None):
     parser.add_argument("--no-cache", action="store_true", help="Bypass verification baseline reuse")
     parser.add_argument("--repairs", type=int, choices=range(repair.MAX_REPAIRS + 1),
                         help="Maximum extra model attempts after failed verification (default 2)")
+    parser.add_argument("--review", action="store_true", help="Independently review a verified patch with Codex")
+    parser.add_argument("--review-model", help="Codex reviewer model, defaults to your Codex model")
+    parser.add_argument("--review-effort", choices=review.EFFORTS, help="Reviewer reasoning effort (default medium)")
     args = parser.parse_args(argv)
     if args.issue is not None:
         if args.verify_plan:
@@ -139,6 +143,10 @@ async def main(argv=None):
         parser.error("Verification requires an engineering assignment")
     if args.no_cache and not (args.verify_plan or args.auto_plan):
         parser.error("--no-cache requires verification")
+    if args.review and not (args.verify_plan or args.auto_plan):
+        parser.error("--review requires --issue, --auto-plan or --verify-plan")
+    if (args.review_model or args.review_effort) and not args.review:
+        parser.error("Reviewer options require --review")
     if args.repairs and not (args.verify_plan or args.auto_plan):
         parser.error("--repairs requires verification")
     if args.repairs is None:
@@ -163,7 +171,11 @@ async def main(argv=None):
             raise RuntimeError("Install engineering/requirements.txt in the active Python environment.") from error
 
         async with connect() as provider:
-            await execute(provider, args, requested, effort=effort)
+            directory = await execute(provider, args, requested, effort=effort)
+        if args.review:
+            result = review.review(directory, model=args.review_model, effort=args.review_effort or "medium")
+            if not result["approved"]:
+                raise SystemExit(1)
     except (ImportError, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         parser.exit(1, f"Engineering failed: {error or type(error).__name__}\n")
 

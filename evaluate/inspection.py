@@ -99,10 +99,12 @@ def validate_json(value, schema):
 
 
 class Codex:
-    def __init__(self, executable, root, model=None):
+    def __init__(self, executable, root, model=None, *, effort=None):
         self.executable = executable
         self.root = root
         self.model = model
+        self.effort = effort
+        self.usage = None
         if self.model is None:
             config = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "config.toml"
             if config.is_file():
@@ -110,6 +112,7 @@ class Codex:
                     self.model = tomllib.load(stream).get("model")
 
     def ask(self, instructions, context, schema):
+        self.usage = None
         prompt = f"{instructions}\n\n{UNTRUSTED_NOTICE}\n\n" + json.dumps(context, ensure_ascii=False)
         with TemporaryDirectory(prefix="evaluate-codex-") as temporary:
             schema_path = Path(temporary) / "schema.json"
@@ -124,14 +127,29 @@ class Codex:
             ]
             if self.model:
                 command.extend(("--model", self.model))
+            if self.effort:
+                command.extend(("-c", f"model_reasoning_effort={json.dumps(self.effort)}"))
+            if self.root is None:
+                # An independent reviewer has only the supplied evidence, no project directory.
+                command.extend(("--skip-git-repo-check", "--disable", "multi_agent", "--json"))
             result = subprocess.run(
-                [*command, "-"], cwd=self.root, input=prompt.encode(), capture_output=True, timeout=240,
+                [*command, "-"], cwd=temporary if self.root is None else self.root,
+                input=prompt.encode(), capture_output=True, timeout=240,
             )
             if result.returncode or not output_path.is_file():
                 detail = result.stderr.decode("utf-8", "replace").splitlines()
                 errors = [line for line in detail if line.startswith(("ERROR", "Error", "error"))]
                 message = errors[-1][:300] if errors else f"exit {result.returncode}"
                 raise OSError(f"Codex did not produce a report ({message})")
+            if self.root is None:
+                for line in result.stdout.splitlines():
+                    event = json.loads(line)
+                    if event.get("type") == "turn.completed":
+                        usage = event.get("usage") or {}
+                        self.usage = {k: v for k, v in usage.items()
+                                      if k.endswith("_tokens") and type(v) is int and v >= 0}
+                if output_path.stat().st_size > 64 * 1024:
+                    raise ValueError("Oversized review response")
             value = json.loads(output_path.read_text(encoding="utf-8"))
         validate_json(value, schema)
         return value

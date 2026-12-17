@@ -138,6 +138,8 @@ class PlanTests(unittest.TestCase):
 
     @unittest.skipUnless(os.getenv("DAVID_DOCKER_TEST") == "1", "requires local Docker")
     def test_issue_to_verified_patch(self):
+        from engineering.test_review import APPROVAL
+
         async def solve(model, task, call):
             self.assertIn("tests/test_calc_regression.py", task)
             call("edit_file", dict(path="tests/test_calc_regression.py",
@@ -154,13 +156,19 @@ class PlanTests(unittest.TestCase):
             with patch.object(runner, "checkout", side_effect=lambda *_: nullcontext(root)), \
                  patch.object(plan, "candidate", return_value=dict(REPORT, commit=sha)), \
                  patch("engineering.providers.agy.connect") as connect, \
+                 patch("engineering.review.shutil.which", return_value="codex"), \
+                 patch("engineering.review.Codex") as reviewer, \
                  patch.object(agent, "execute", partial(agent.execute, runs=root/"out")), \
                  patch.object(verify, "verification_slot", return_value=nullcontext(None)), \
                  patch("builtins.print"):
                 connect.return_value.__aenter__.return_value = provider
+                reviewer.return_value.model = "strong"
+                reviewer.return_value.usage = {}
+                reviewer.return_value.ask.return_value = APPROVAL
                 try:
                     asyncio.run(agent.main(["--repo", "org/repo", "--issue", "9",
-                                            "--provider", "agy", "--model", "small"]))
+                                            "--provider", "agy", "--model", "small",
+                                            "--review", "--review-model", "strong"]))
                 except SystemExit:
                     result = next(root.glob("out/*/verification.json"), None)
                     if result is None:
@@ -171,5 +179,10 @@ class PlanTests(unittest.TestCase):
             self.assertEqual(verify.load_plan(saved).commit, sha)
             result = json.loads((saved.parent / "verification.json").read_text())
             self.assertTrue(result["verified"], result)
+            reviewer.return_value.ask.assert_called_once()
+            decision = json.loads((saved.parent / "review.json").read_text())
+            self.assertTrue(decision["approved"])
+            self.assertEqual(decision["patch_sha256"], result["patch_sha256"])
+            self.assertIn("Wrong value", (saved.parent / "task.txt").read_text())
             self.assertEqual([s["name"] for s in result["stages"]],
                              ["regression", "targeted", "module", "full", "quality:syntax"])

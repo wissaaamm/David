@@ -335,7 +335,8 @@ applied changes with `get_diff`.
 - A changed, eligible patch goes through independent verification again.
   Only original suite and quality baselines can come from the cache.
 
-Each planned run keeps `plan.json` at the run root and saves each proposal
+Each planned run keeps the original assignment in `task.txt`, the plan in
+`plan.json` and each proposal
 in `attempt-1/`, `attempt-2/` and so on. Each attempt has its own
 `result.json`, `verification.json` and, when export succeeded, `changes.patch`.
 The root patch and verdict reflect the last attempt. Root `result.json`
@@ -414,7 +415,64 @@ commit, exact command, image IDs, database option, profile and dependency
 archive digest. Regression and patched results always run again. Use
 `--no-cache` to bypass cache reads and writes, for example on a flaky suite.
 
-### Small Python benchmark
+## Independent AI review
+
+Review is opt-in and consumes Codex quota. Install and sign in to the
+Codex CLI as for evaluation. Set `$run` to a trusted local David engineering
+run directory. To review a previously verified patch once, run
+
+```powershell
+& $python -B -m engineering.review --run $run --effort medium
+```
+
+To review automatically after a successful engineering run, add
+`--review`. The engineering provider closes before David starts the
+independent Codex session. To choose the reviewer separately, set
+`$reviewModel` to a Codex model available to your account.
+
+```powershell
+& $python -B -m engineering.agent --repo $repo --issue $number --review `
+    --review-model $reviewModel --review-effort high
+```
+
+The standalone command accepts `--model` and `--effort`. Both commands
+default to the model in the local Codex configuration and medium effort.
+Supported effort settings are `low`, `medium`, `high` and `xhigh` subject
+to model support. The provider and model used to write the patch are
+independent of this choice.
+
+David checks the final patch hash, pinned environment, plan, original
+regression failure, patched results and full-suite coverage before review.
+Review needs the engineering run's `result.json`, `task.txt`, `plan.json`,
+`changes.patch` and `verification.json`. It trusts David's local records.
+Do not supply run directories downloaded from third parties. Runs created
+before assignment saving need their original task restored in `task.txt`.
+
+David fetches the same public commit and sends the assignment, full patch,
+test counts, original source or excerpts, and relevant test and contribution
+guidance when available. Use public data only. The original model's summary
+and raw logs are excluded. The reviewer has a temporary read-only session
+with shell tools, hooks, apps, plugins, multi-agent work and web search
+disabled. The timeout is 240 seconds. Patches over 48,000 bytes or evidence
+over 110,000 serialized bytes require manual review.
+
+David validates the decision, findings and diff locations, then checks the
+run evidence again. The separate `review.json` records the decision, patch
+and context hashes, reviewer settings, reported token usage and assessments
+of correctness, scope, tests and project conventions. A line number of 0
+indicates a file-wide finding. An existing review blocks repeat spending.
+
+| Decision | Meaning |
+| --- | --- |
+| `APPROVE` | Technical review passed. Advisory findings may remain. |
+| `REQUEST_CHANGES` | At least one blocking defect needs correction. |
+| `NEEDS_HUMAN_REVIEW` | The reviewer found material uncertainty. |
+
+With review enabled, only approval returns exit code zero. A missing or
+invalid response cannot approve a patch. Review leaves the patch and test
+verdict intact. It never publishes, opens a PR or authorizes submission.
+
+## Small Python benchmark
 
 Run one live Hydrogen Low attempt on a deliberately broken paginator. This
 uses Antigravity quota and the local Python Docker image. It does not fetch
@@ -510,7 +568,7 @@ simulated model responses and require no Copilot credits.
 
 ```powershell
 $python = '.\.venv\Scripts\python.exe'
-$tests = 'discovery.test_contributor_resume', 'evaluate.test_evaluate_repos', 'engineering.test_sandbox', 'engineering.test_tools', 'engineering.test_postgres', 'engineering.test_agent', 'engineering.test_verification', 'engineering.test_environment', 'engineering.test_plan', 'engineering.test_repair'
+$tests = 'discovery.test_contributor_resume', 'evaluate.test_evaluate_repos', 'engineering.test_sandbox', 'engineering.test_tools', 'engineering.test_postgres', 'engineering.test_agent', 'engineering.test_verification', 'engineering.test_environment', 'engineering.test_plan', 'engineering.test_repair', 'engineering.test_review'
 & $python -B -m unittest @tests
 $env:DAVID_DOCKER_TEST = '1'
 & $python -B -m unittest @tests
