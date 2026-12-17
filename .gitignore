@@ -7,4 +7,6 @@ contributers.md
 /.venv/
 /engineering.local.toml
 /workspace/engineering/
+/workspace/orchestration/
+/__pycache__/
 */__pycache__/*

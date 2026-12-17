@@ -248,6 +248,97 @@ token counts, tool-call count and model summary. David captures the full
 incomplete run can leave a partial patch. Review all patches as untrusted.
 The model's summary and the presence of a diff do not establish test success.
 
+## Run the end-to-end pipeline
+
+From David's root, use the virtual environment above. Preview the queue and
+inspect previous jobs offline. Neither command writes state or calls GitHub,
+Docker or a model.
+
+```powershell
+$python = '.\.venv\Scripts\python.exe'
+& $python -B -m david run --dry-run --limit 5
+& $python -B -m david status
+```
+
+To take one eligible issue through engineering, independent verification,
+review and any permitted repairs, run
+
+```powershell
+& $python -B -m david run --limit 1
+```
+
+This live command needs GitHub access through an authenticated `gh` or
+GitHub token, Git, the appropriate Docker images and both model logins.
+It uses the saved `engineering.local.toml` settings. Without a config or
+an explicit provider or model it selects Antigravity Hydrogen Low. Codex
+reviews every verified proposal using the configured Codex model at
+medium effort. To override these choices for one invocation, use
+
+```powershell
+& $python -B -m david run --provider agy --model gemini-4-hydrogen --effort low `
+    --review-model $reviewModel --review-effort high --repairs 1
+```
+
+Use `--provider copilot --model auto` for Copilot Auto. Runtime and
+dependency selection default to automatic detection. Use `--runtime`,
+`--deps`, `--postgres` and `--no-cache` as for a single engineering task.
+These settings apply to every selected job.
+
+David reads completed `READY` evaluations from the local SQLite database.
+Interrupted or budget-paused jobs come first. Other candidates follow the
+report ranking by confidence, fix size, repository and issue. Before spending
+engineering quota David checks repository availability, issue status,
+assignments and linked fixes on GitHub. Ineligible items are skipped without
+using the job limit. A preview shows local candidates before those checks.
+The pipeline uses the evaluated commit and stops at a local patch. It
+never opens a PR, pushes a branch or contacts maintainers.
+
+To screen new repositories first, add `--evaluate N`. For example,
+`--evaluate 2 --limit 1` evaluates up to two unprocessed entries in
+`repos.md`, then selects from all saved candidates. This consumes
+evaluation quota and updates the evaluation database, processed flags and
+tracked `data/final-candidates.md` report. Set `--evaluation-model` to
+override the Codex model for screening. A plain run leaves evaluation
+state unchanged.
+
+### Limits and recovery
+
+| Option | Default | Scope |
+| --- | ---: | --- |
+| `--limit` | 1 | Eligible jobs per invocation |
+| `--repairs` | 2 | Additional proposals per job, shared by verification and review |
+| `--max-attempts` | 3 | New engineering attempts across all jobs |
+| `--max-calls` | 12 | New model sessions across screening, engineering and review |
+| `--max-tokens` | 500,000 | Reported input plus output tokens across those sessions |
+
+An engineering session can include multiple turns and tool calls. David
+checks the invocation limits before each new session. A session in progress
+can exceed the token threshold because providers report usage afterwards.
+Missing usage blocks further spending in that invocation. The summary
+reports new sessions and tokens only. Provider credits and prices vary.
+
+One local worker holds the queue lock. Jobs and model checkpoints live in
+`workspace/orchestration/state.sqlite3`. Each engineering run saves files
+under `workspace/engineering/run-*/`. Keep both directories private and
+use only trusted local state. Run `python -m david status` to find a job's
+latest directory and outcome.
+
+- Rerun the command to resume `PAUSED` or interrupted `RUNNING` jobs.
+  Repeat `--evaluate N` to resume interrupted screening. The invocation
+  budgets reset. Matching model responses are reused without another
+  charge. David rebuilds the environment, verifies each saved proposal
+  again and checks review evidence before accepting a decision.
+- Keep the same model settings, assignment, plan and environment when
+  resuming. Changed inputs to a saved engineering or review step block
+  reuse. A model call interrupted before its response was saved can have
+  consumed quota. Use `--retry-blocked` to explicitly allow retrying such
+  calls or revisiting jobs blocked by setup errors.
+- `FAILED`, `SKIPPED` and `NEEDS_HUMAN_REVIEW` jobs stay out of the queue
+  for that commit. `APPROVED` suppresses repeat work on the same issue
+  across commits. Approval requires matching task, repository, commit,
+  patch digest, verification and independent review. Inspect the artifacts
+  and recheck upstream eligibility and contribution policies before submission.
+
 ## Automatic verification plans
 
 Use `engineering.plan` to preview a plan without opening a model session,
@@ -592,7 +683,7 @@ simulated model responses and require no Copilot credits.
 
 ```powershell
 $python = '.\.venv\Scripts\python.exe'
-$tests = 'discovery.test_contributor_resume', 'evaluate.test_evaluate_repos', 'engineering.test_sandbox', 'engineering.test_tools', 'engineering.test_postgres', 'engineering.test_agent', 'engineering.test_verification', 'engineering.test_environment', 'engineering.test_plan', 'engineering.test_repair', 'engineering.test_review'
+$tests = 'discovery.test_contributor_resume', 'evaluate.test_evaluate_repos', 'engineering.test_sandbox', 'engineering.test_tools', 'engineering.test_postgres', 'engineering.test_agent', 'engineering.test_verification', 'engineering.test_environment', 'engineering.test_plan', 'engineering.test_repair', 'engineering.test_review', 'orchestration.test_pipeline'
 & $python -B -m unittest @tests
 $env:DAVID_DOCKER_TEST = '1'
 & $python -B -m unittest @tests

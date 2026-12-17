@@ -19,6 +19,12 @@ CONFIG = runner.ROOT / "engineering.local.toml"
 RUNS = runner.ROOT / "workspace" / "engineering"
 
 
+class RunStopped(RuntimeError):
+    def __init__(self, reason, message):
+        super().__init__(message)
+        self.reason = reason
+
+
 def settings(args, path=CONFIG):
     config = {}
     if path.exists():
@@ -42,7 +48,18 @@ def settings(args, path=CONFIG):
     return provider, model, effort
 
 
-async def execute(provider: Provider, args, requested, runs=RUNS, *, effort=None, details=None):
+def connection(provider):
+    try:
+        if provider == "agy":
+            from engineering.providers.agy import connect
+        else:
+            from engineering.providers.copilot import connect
+    except ModuleNotFoundError as error:
+        raise RuntimeError("Install engineering/requirements.txt in the active Python environment.") from error
+    return connect()
+
+
+async def execute(provider: Provider, args, requested, runs=RUNS, *, effort=None, details=None, journal=None):
     models = await provider.list_models()
     if args.list_models:
         for model in models:
@@ -60,6 +77,8 @@ async def execute(provider: Provider, args, requested, runs=RUNS, *, effort=None
 
     runs.mkdir(parents=True, exist_ok=True)
     directory = Path(mkdtemp(prefix="run-", dir=runs))
+    if journal:
+        journal.artifacts(directory)
     print(f"Using {args.provider} / {model}. Saving to {directory}", flush=True)
     report = dict(provider=args.provider, model=model, repository=args.repo, commit=args.commit,
                   runtime=args.runtime, deps=args.deps, postgres=args.postgres, status="incomplete")
@@ -78,7 +97,7 @@ async def execute(provider: Provider, args, requested, runs=RUNS, *, effort=None
         planning.save(args.plan, directory / "plan.json")
         if args.review:
             reviewer = partial(review.review, tree=tree, model=args.review_model,
-                               effort=args.review_effort or "medium")
+                               effort=args.review_effort or "medium", journal=journal)
         return args.plan
 
     planned = getattr(args, "auto_plan", False) or getattr(args, "plan", None) is not None
@@ -92,11 +111,13 @@ async def execute(provider: Provider, args, requested, runs=RUNS, *, effort=None
                 started = True
                 report.update(runtime=details["runtime"], deps=details["profile"])
                 verdict = await repair.run(provider, args.task, args.plan, fresh, directory, report,
-                                           repairs=args.repairs, use_cache=not args.no_cache, reviewer=reviewer)
+                                           repairs=args.repairs, use_cache=not args.no_cache,
+                                           reviewer=reviewer, journal=journal)
+            stop = report["stop_reason"]
             if not verdict["verified"]:
-                raise RuntimeError(f"Verification stopped ({report['stop_reason']}): {verdict['reason']}")
+                raise RunStopped(stop, f"Verification stopped ({stop}): {verdict['reason']}")
             if args.review and report.get("review_decision") != "APPROVE":
-                raise RuntimeError(f"Review stopped ({report['stop_reason']}): {report.get('review_decision')}")
+                raise RunStopped(stop, f"Review stopped ({stop}): {report.get('review_decision')}")
         else:
             with runner.agent_session(args.repo, args.commit, args.runtime, **options) as agent:
                 started = True
@@ -170,15 +191,7 @@ async def main(argv=None):
         args.provider, requested, effort = settings(args)
         if not args.list_models and not requested:
             parser.error("Choose a model with --model or engineering.local.toml")
-        try:
-            if args.provider == "agy":
-                from engineering.providers.agy import connect
-            else:
-                from engineering.providers.copilot import connect
-        except ModuleNotFoundError as error:
-            raise RuntimeError("Install engineering/requirements.txt in the active Python environment.") from error
-
-        async with connect() as provider:
+        async with connection(args.provider) as provider:
             await execute(provider, args, requested, effort=effort)
     except (ImportError, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         parser.exit(1, f"Engineering failed: {error or type(error).__name__}\n")

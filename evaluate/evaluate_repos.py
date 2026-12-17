@@ -170,15 +170,18 @@ def markdown_text(value):
     return re.sub(r"([\\`*_\[\]()!~|])", r"\\\1", html.escape(clean))
 
 
+def ranking(item):
+    repo, report = item
+    return (report["status"] != "READY", CONFIDENCE[report["confidence"]], FIX_SIZE[report["fix_size"]],
+            repo.lower(), report["issue_number"])
+
+
 def write_report(state, path):
     candidates = [
         (repo, json.loads(report))
         for repo, report in state.execute("SELECT repo, report FROM candidates")
     ]
-    candidates.sort(key=lambda item: (
-        item[1]["status"] != "READY", CONFIDENCE[item[1]["confidence"]], FIX_SIZE[item[1]["fix_size"]],
-        item[0].lower(), item[1]["issue_number"],
-    ))
+    candidates.sort(key=ranking)
     ready = sum(report["status"] == "READY" for _, report in candidates)
     lines = ["# Final candidates", "", f"{ready} ready out of {len(candidates)} inspected issues.", ""]
     for repo, report in candidates:

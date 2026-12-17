@@ -11,14 +11,12 @@ keeping model usage and review effort low.
 - Check `git status --short --branch` and `git log -5 --oneline`. Preserve local
   work. Read [engineering/README.md](engineering/README.md) before changing
   execution, dependencies, tools, or database support.
-- The last verified milestone was `5b64bb5` (December 16, 2026). David can
-  discover repositories, evaluate issues, run a pinned checkout in Docker,
-  reproduce Laravel #54401, and export edits as a patch. The engineering model
-  has yet to produce a fix through these tools. Check newer commits for progress.
-- **Next milestone** is to connect a lower-cost engineering model to
-  `engineering.runner.agent_session` and demonstrate one fix plus a regression
-  test. Reuse the existing tools. Prove one case end to end before expanding
-  the queue or adding more package managers.
+- David can take a completed evaluation through planning, engineering,
+  independent verification, review and bounded repairs. The orchestrator
+  stops at a local patch for human inspection. Preview the queue offline
+  with `py -B -m david run --dry-run` and inspect jobs with `py -B -m david status`.
+- **Next milestone** is to demonstrate the complete orchestrator with one
+  live case, then prepare pre-publication checks and PR drafts.
 - This roadmap gives context for the user's current request. It does not
   authorize running live batches, pushing branches, or posting to GitHub.
 
@@ -46,17 +44,20 @@ implementation, and review. Keep these responsibilities separate.
    `ALREADY_ADDRESSED`, and `REJECTED`.
 4. **Engineering** — `engineering/runner.py` fetches the selected public repo
    at its full commit SHA. `sandbox.py` runs the snapshot. `tools.py` provides
-   file access, command execution, and patch export. The planned controller
-   should assign one candidate, bound tool calls, time and tokens, and persist
-   the patch and structured outcome before the disposable session closes.
-5. **Independent verification and review (planned)** — Start from a fresh
+   file access, command execution, and patch export. `engineering/agent.py`
+   runs a bounded assignment with Copilot or Antigravity. `repair.py` shares
+   the retry budget across failed verification and blocking review findings.
+5. **Independent verification and review** — Start from a fresh
    pinned snapshot. Run the regression test against the original code, prove
    it fails for the intended reason, apply the fix, then rerun the regression
    and relevant existing tests. Record actual results. Distinguish a failed
    fix from a blocked environment. A separate stronger model reviews passing
    diffs for correctness, scope, test quality, and project conventions.
-6. **Orchestration and publishing (planned)** — Connect the stages with
-   resumable task state, duplicate prevention, retries, and cost tracking.
+6. **Orchestration** — `david.py` selects ranked jobs, rechecks availability
+   and requires matching verification and approval. `orchestration/state.py`
+   stores job state, model checkpoints and reported usage in the ignored
+   `workspace/orchestration/state.sqlite3`. See the engineering README for limits.
+7. **Publishing (planned)** —
    Only verified and approved changes should reach the host-side publisher.
    Recheck upstream status and contribution rules before opening a PR. Record
    the commit and PR URL. Never auto-merge.
@@ -72,8 +73,8 @@ implementation, and review. Keep these responsibilities separate.
   Collect the final diff before cleanup. A patch alone proves no tests passed.
 - Preserve non-root, offline, resource-limited execution without host bind
   mounts. Dockerfiles live in `workspace/docker/`. Seven language runtimes
-  exist. Automated dependency preparation currently supports PHP Composer
-  through `engineering/dependencies.py` in a separate networked resolver.
+  exist. Automated dependency preparation supports PHP Composer and Python
+  wheels through separate networked resolvers.
 - PostgreSQL 17 is opt-in via `postgres=True` or `--postgres`.
   `engineering/postgres.py` creates a fresh database per session and shares a
   private Unix socket with the client. Preserve cleanup on errors and timeouts.
@@ -103,10 +104,11 @@ The first invocation runs offline unit tests. Set the environment variable
 to include disposable Docker integration tests.
 
 ```powershell
-$tests = 'discovery.test_contributor_resume', 'evaluate.test_evaluate_repos', 'engineering.test_sandbox', 'engineering.test_tools', 'engineering.test_postgres'
-py -B -m unittest @tests
+$python = '.\.venv\Scripts\python.exe'
+$tests = 'discovery.test_contributor_resume', 'evaluate.test_evaluate_repos', 'engineering.test_sandbox', 'engineering.test_tools', 'engineering.test_postgres', 'engineering.test_agent', 'engineering.test_verification', 'engineering.test_environment', 'engineering.test_plan', 'engineering.test_repair', 'engineering.test_review', 'orchestration.test_pipeline'
+& $python -B -m unittest @tests
 $env:DAVID_DOCKER_TEST = '1'
-py -B -m unittest @tests
+& $python -B -m unittest @tests
 ```
 
 The separate Laravel baseline downloads public source and Composer packages.

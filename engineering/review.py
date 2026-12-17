@@ -183,7 +183,7 @@ def validate_decision(response, hunks):
     _require(blocking == (response["decision"] == "REQUEST_CHANGES"), "Inconsistent review decision")
 
 
-def review(directory, *, model=None, effort="medium", tree=None):
+def review(directory, *, model=None, effort="medium", tree=None, journal=None):
     output = directory / "review.json"
     _require(not output.exists(), "This run already has a review.json")
     evidence, plan = _evidence(directory)
@@ -197,9 +197,16 @@ def review(directory, *, model=None, effort="medium", tree=None):
     serialized = json.dumps(context, ensure_ascii=False).encode()
     _require(len(serialized) <= 110_000, "Review input exceeds 110 KB")
     print(f"Reviewing {evidence['repository']} with Codex / {reviewer.model} / {effort}", flush=True)
-    response = reviewer.ask(INSTRUCTIONS, context, SCHEMA)
+    saved = journal and journal.begin("review", evidence["patch_sha256"],
+                                      [reviewer.model, effort, INSTRUCTIONS, SCHEMA, context])
+    if saved:
+        response, reviewer.usage = saved
+    else:
+        response = reviewer.ask(INSTRUCTIONS, context, SCHEMA)
     validate_decision(response, hunks)
     _require(_evidence(directory) == (evidence, plan), "Run changed during review")
+    if journal and not saved:
+        journal.finish(response, reviewer.usage)
     report = dict(response, approved=response["decision"] == "APPROVE",
                   repository=evidence["repository"], commit=evidence["commit"],
                   patch_sha256=evidence["patch_sha256"], context_sha256=hashlib.sha256(serialized).hexdigest(),
@@ -209,6 +216,22 @@ def review(directory, *, model=None, effort="medium", tree=None):
         json.dump(report, stream, indent=2)
     print(f"{report['decision']} ({output})")
     return report
+
+
+def approved_patch(directory, repo, sha, task):
+    """Check the saved approval and verification against the selected assignment."""
+    evidence, plan = _evidence(directory)
+    result = json.loads(_read(directory, "result.json", 1_000_000))
+    decision = json.loads(_read(directory, "review.json", 512_000))
+    _require(result["stop_reason"] == "verified" and result["review_decision"] == "APPROVE"
+             and decision["approved"] is True and decision["decision"] == "APPROVE"
+             and decision["repository"] == evidence["repository"] == repo
+             and decision["commit"] == evidence["commit"] == sha
+             and evidence["assignment"].replace("\r\n", "\n") == task
+             and decision["patch_sha256"] == evidence["patch_sha256"],
+             "Missing matching verification and review approval")
+    validate_decision({key: decision[key] for key in SCHEMA["properties"]}, _hunks(evidence["patch"], plan))
+    return directory / "changes.patch"
 
 
 def main(argv=None):

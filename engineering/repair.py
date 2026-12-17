@@ -102,7 +102,32 @@ def _review_attempt(reviewer, work, result, verdict):
     return review
 
 
-async def run(provider, task, plan, fresh, directory, report, *, repairs, use_cache, reviewer=None):
+async def _proposal(provider, request, fresh, patch, work, result, journal, identity, plan):
+    # A restart can reuse model output only for the exact same assignment and environment.
+    if journal:
+        inputs = [result["provider"], result["model"], identity, asdict(plan), request,
+                  hashlib.sha256(patch or b"").hexdigest()]
+        saved = journal.begin("engineering", result["attempt"], inputs)
+        if saved:
+            proposal, _ = saved
+            data = proposal["patch"].encode()
+            if hashlib.sha256(data).hexdigest() != proposal["result"]["patch_sha256"]:
+                raise ValueError("Corrupt engineering checkpoint")
+            result.update(proposal["result"])
+            (work / "changes.patch").write_bytes(data)
+            return data
+    with fresh() as session:
+        tools = verification.apply_patch(session, patch) if patch else AgentTools(session)
+        data = await propose(provider, result["model"], request, tools, work, result)
+    if journal:
+        fields = ("summary", "reported_models", "status", "patch_sha256", *USAGE)
+        journal.finish(dict(patch=data.decode(), result={k: result[k] for k in fields}),
+                       {k: result[k] for k in USAGE})
+    return data
+
+
+async def run(provider, task, plan, fresh, directory, report, *, repairs, use_cache,
+              reviewer=None, journal=None):
     """Reuse immutable preparation inputs, never a model workspace or a patched result."""
     if type(repairs) is not int or not 0 <= repairs <= MAX_REPAIRS:
         raise ValueError("Invalid repair budget")
@@ -129,9 +154,7 @@ async def run(provider, task, plan, fresh, directory, report, *, repairs, use_ca
         stop = "interrupted"
         try:
             request = prompt(task, plan, previous, number - 1, findings)
-            with fresh() as session:
-                tools = verification.apply_patch(session, patch) if patch else AgentTools(session)
-                patch = await propose(provider, base["model"], request, tools, work, result)
+            patch = await _proposal(provider, request, fresh, patch, work, result, journal, identity, plan)
             digest = result["patch_sha256"]
             verdict = _check(fresh, patch, digest, plan, identity, seen, locked_test, use_cache)
             print(f"Attempt {number}: {verdict['status']} — {verdict['reason']}", flush=True)

@@ -114,7 +114,7 @@ def exclusive_update(path):
 
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
-            raise OSError(f"Another discovery process is updating {path.name}.") from exc
+            raise OSError(f"Another process is updating {path.name}.") from exc
         yield
 
 
