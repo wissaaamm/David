@@ -1,0 +1,181 @@
+# David
+
+Can a small engineering model fix a real open-source bug, prove the fix, and get it through independent review? How much of a limited Codex allowance does that take?
+
+David is an experiment in making useful open-source contributions on a budget. Python handles repository searches, test execution and retry limits. A configurable model writes the patch. Codex investigates promising issues and reviews verified changes.
+
+**Current milestone** · David produced a verified local patch for [python-slugify #222](https://github.com/un33k/python-slugify/issues/222) that passed independent AI review. A human decides what to submit. Opening pull requests is planned.
+
+[How it works](#how-it-works) · [Results and cost](#results-and-cost) · [Quick start](#quick-start) · [Model selection](#model-selection) · [Engineering decisions](#engineering-decisions) · [Roadmap](#roadmap)
+
+## How it works
+
+```mermaid
+flowchart TD
+    A[GitHub contributor history] --> B[Rank active repositories]
+    B --> C[Screen issues and inspect pinned source]
+    C --> D[Recheck a READY issue and plan tests]
+    D --> E[Run preflight and reproduce the bug]
+    E --> F[Engineer proposes a patch]
+    F --> G[Verify in fresh containers]
+    G -->|Pass| H[Independent Codex review]
+    G -->|Fix failed| I{Repair budget left?}
+    H -->|Changes requested| I
+    I -->|Yes| F
+    I -->|No| J[Stop with evidence]
+    H -->|Approve| K[Local patch for human inspection]
+    K -.-> L[Planned upstream checks and draft PR]
+```
+
+1. **Find welcoming projects.** [Discovery](discovery/find_repos.py) traces contributors' recent PRs. By default, a project needs at least 10 merged PRs from five distinct human authors in 90 days. Projects with more distinct outside contributors rank higher.
+2. **Choose an issue.** [Evaluation](evaluate/evaluate_repos.py) checks bug reports, including unlabeled ones, against assignments, related PRs, discussions and contribution rules. Codex inspects source at a specific commit. A `READY` finding needs evidence, a likely cause and a focused test plan. The [candidate report](data/final-candidates.md) is a snapshot. The queue comes from SQLite.
+3. **Plan and reproduce.** [David](david.py) rechecks availability. The [planner](engineering/plan.py) selects source files, relevant tests and a full suite. Preflight checks the environment before spending an engineering attempt. For supported Python examples, David can generate and prove the failing test itself.
+4. **Fix and verify.** The engineer works in a disposable checkout. The [verifier](engineering/verification.py) runs the regression against the original code, checks why it failed, then applies the fix and reruns tests. It compares individual results with the original suite to catch regressions.
+5. **Review and repair.** A [separate Codex session](engineering/review.py) examines the diff, source and test evidence. Blocking findings and verification failures share up to two repairs. Each revision must pass verification again. A blocked environment or an ambiguous review can stop the job early.
+
+## Results and cost
+
+### One real bug, two attempts
+
+At [commit `1993bc3`](https://github.com/un33k/python-slugify/tree/1993bc32d58d5ef1d4dcd3aaf740369c9671cdb2), truncating the Tamil word `தமிழ்` could split a letter from its combining mark. With a length limit of four, the expected output was `தமி`.
+
+Hydrogen Low's first patch passed verification. The reviewer found a second edge case. A word that fit exactly could leave an invisible joiner at the end of the slug. Hydrogen revised the fix, and Codex approved the second patch.
+
+| Check | Original commit | Final patch |
+| --- | ---: | ---: |
+| New regression | 1 failed | 1 passed |
+| Existing combining-mark tests | 7 passed | 7 passed |
+| Full suite | 140 passed, 1 skipped | 141 passed, 1 skipped |
+
+The focused tests are included in the full suite. The extra passing test is the new regression.
+
+### Where the model usage went
+
+The December 17, 2026 run recorded seven model sessions, including the repair and both reviews. The counts below come from the orchestration journal's `calls` table, grouped by phase. Cached input is included once.
+
+| Stage | Sessions | Input tokens | Output tokens | Total |
+| --- | ---: | ---: | ---: | ---: |
+| Codex evaluation | 3 | 46,841 | 1,332 | 48,173 |
+| Antigravity engineering | 2 | 66,827 | 9,864 | 76,691 |
+| Codex review | 2 | 35,486 | 684 | 36,170 |
+| **Total** | **7** | **149,154** | **11,880** | **161,034** |
+
+```mermaid
+pie showData
+    title Reported tokens by stage
+    "Engineering (Hydrogen Low)" : 76691
+    "Evaluation (Codex)" : 48173
+    "Review (Codex)" : 36170
+```
+
+**47.6% of reported tokens went to Antigravity.** Codex handled the remaining 84,343 tokens. These are provider-reported counts. Each provider has its own tokenizer, allowance and pricing. The journal covers this run's model sessions and excludes development work, manual experiments and subscription fees.
+
+### How many patches fit in five hours?
+
+[OpenAI's Plus usage estimates](https://developers.openai.com/codex/pricing/#included-usage) list 18–150 local messages per five hours for GPT-6.3 Astra, the model used for this review. If each of the five Codex sessions consumed one typical Astra message's allowance, that range would cover **3–30 similar jobs**. Ten would require about 50 such messages, plus 20 Antigravity sessions.
+
+This estimates quota only. A session can cost more or less than a typical message. Elapsed time, rejected candidates, retries, weekly limits and the second provider's quota also affect throughput. We haven't measured a five-hour maximum or a PR acceptance rate.
+
+### The ten-PR benchmark
+
+The comparison we want is simple. Give Codex the same starting queue and ask it directly to find and prepare ten contributions.
+
+> Find ten eligible bugs in these public repositories. Respect each project's contribution rules. For each bug, prepare a focused patch, a regression test that fails before the fix, and evidence that the existing suite still passes. Leave everything local for independent review.
+
+What would change **if ten jobs repeated the measured workload exactly**? The second bar assigns all three stages' tokens to Codex. A direct prompt could produce a very different workload.
+
+```text
+Illustrative Codex token volume for ten jobs
+David, same mix       █████████████░░░░░░░░░░░░    843,430
+All stages on Codex   █████████████████████████  1,610,340
+```
+
+David would also use 766,910 Antigravity tokens in that scenario. **The direct-prompt benchmark is still unmeasured.**
+
+To test whether David is cheaper, start both approaches from the same frozen queue in separate five-hour windows. Apply the same independent acceptance checks and count failed attempts. Record the allowance consumed on each account, total cost per approved patch, elapsed time and human review time. Track submissions and merges separately.
+
+## Quick start
+
+Use Python 3.11+ and Git. These PowerShell commands run from the repository root.
+
+```powershell
+py -m venv .venv
+$python = '.\.venv\Scripts\python.exe'
+& $python -m pip install -r engineering/requirements.txt
+& $python -B -m unittest
+& $python -B -m david run --dry-run
+& $python -B -m david status
+```
+
+The tests use simulated model responses. Queue preview and status work offline. A fresh clone has no local evaluations or saved jobs.
+
+### Try one live assignment
+
+Sign in to the GitHub CLI (`gh`), Codex CLI and your chosen engineering provider. Start Docker in Linux container mode. Build the image for the target project. For Python, run the following command.
+
+```powershell
+docker build -t opensource-python:3.13 -f workspace/docker/Dockerfile.python workspace/docker
+```
+
+Create `data/contributers.md` with one GitHub login per line. Keep that spelling. Discovery updates the local `repos.md` queue. Evaluation consumes Codex allowance and regenerates the tracked candidate report from local history.
+
+```powershell
+& $python -B -m discovery.find_repos
+& $python -B -m evaluate.evaluate_repos --batch-size 1
+& $python -B -m david run --dry-run --limit 1
+```
+
+If the preview shows a suitable job and its runtime is ready, the next command uses live model quota. It allows one initial engineering attempt and one repair.
+
+```powershell
+& $python -B -m david run --limit 1 --repairs 1 --provider agy --model gemini-4-hydrogen --effort low --review-model gpt-6.3-astra --review-effort medium
+& $python -B -m david status
+```
+
+Inspect `changes.patch`, `verification.json` and `review.json` in the reported directory under `workspace/engineering/`. Keep local run directories private. Use public project data only. Selected source excerpts, issue text and tool output can reach the configured providers.
+
+## Model selection
+
+| Role | Selection | Example |
+| --- | --- | --- |
+| Issue evaluation | Codex via `david run --evaluate N --evaluation-model ID` or standalone `evaluate.evaluate_repos --model ID` | `gpt-6.2-sol` |
+| Engineering | Antigravity via `--provider agy --model FAMILY --effort LEVEL` | `gemini-4-hydrogen` with `low`, `medium`, `high` or `xhigh` when available |
+| Engineering | GitHub Copilot via `--provider copilot --model ID` | A named model from the account catalog, or `auto` if offered |
+| Independent review | Codex via `--review-model ID --review-effort LEVEL` | `gpt-6.3-astra` at `medium` in the measured run |
+
+Evaluation and review default to your configured Codex model. You can choose them independently from [available Codex models](https://developers.openai.com/codex/models/), including `gpt-6.1-terra`, `gpt-6.2-sol` and `gpt-6.3-astra` where offered. David accepts review effort values of `low`, `medium` (default), `high` and `xhigh`. Your model and plan determine which work.
+
+The orchestrator defaults to Hydrogen Low when no engineering configuration or model selection is supplied. Check the available engineering models without sending a task.
+
+```powershell
+& $python -B -m engineering.agent --provider agy --list-models
+& $python -B -m engineering.agent --provider agy --model gemini-4-hydrogen --effort low --check-model
+# For Copilot, install the matching SDK runtime, then list account choices.
+& $python -m copilot download-runtime
+& $python -B -m engineering.agent --provider copilot --list-models
+```
+
+Save an engineering default in the Git-ignored `engineering.local.toml`. Command-line flags override it for a single run.
+
+```toml
+[engineering]
+provider = "agy"
+model = "gemini-4-hydrogen"
+effort = "low"
+```
+
+## Engineering decisions
+
+- **Executing unfamiliar code.** The [Docker sandbox](engineering/sandbox.py) runs as a non-root user with no network or host bind mounts, a read-only root filesystem, two CPUs, 2 GiB of memory and 128 processes. Python controls Git, credentials and Docker. The engineer gets five operations for listing, reading, editing, running commands and inspecting the diff.
+- **Installing dependencies offline.** Separate networked resolvers fetch Python wheels or Composer packages without the checkout. The sandbox installs from the resulting bundle. Python wheel bundles and compatible test baselines can be reused. PostgreSQL 17 is opt-in via `--postgres` and uses a private Unix socket.
+- **Detecting misleading test results.** A successful command can still omit tests from its XML report. For a specific pytest 9 subtest mismatch, [preflight](engineering/preflight.py) can retry once with pytest 8.4.2 if project constraints allow it. Incomplete evidence blocks verification.
+- **Preventing repeated spend.** [SQLite checkpoints](orchestration/state.py) let interrupted runs reuse completed calls with matching inputs. By default each invocation allows three new engineering attempts and 12 model sessions. The controller checks the 500,000 reported-token threshold between calls. Override these with `--max-attempts`, `--max-calls` and `--max-tokens`. A final call can cross the threshold.
+
+The [Dockerfiles](workspace/docker) cover Python, PHP, Node.js, Go, Rust, Java and C++. Automatic verification plans currently cover Python and PHP. To include Docker integration tests, build all [runtime images](engineering/sandbox.py) and the [PostgreSQL image](engineering/postgres.py), then run the suite again with `$env:DAVID_DOCKER_TEST = '1'`.
+
+## Roadmap
+
+- Run the ten-contribution benchmark across different projects and publish anonymized usage, failures and review outcomes.
+- Recheck issue availability, upstream changes and contribution policies immediately before publication. Generate a draft PR with reproduction steps and test evidence for human approval. Never auto-merge.
+- Extend automatic dependency setup and test planning to the remaining five runtimes.
+- Build on the existing SQLite journal to track review effort, maintainer feedback and merge rates across runs.

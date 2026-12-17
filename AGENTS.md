@@ -9,14 +9,14 @@ keeping model usage and review effort low.
 ## Start here
 
 - Check `git status --short --branch` and `git log -5 --oneline`. Preserve local
-  work. Read [engineering/README.md](engineering/README.md) before changing
+  work. Read [Engineering decisions](README.md#engineering-decisions) before changing
   execution, dependencies, tools, or database support.
 - David can take a completed evaluation through planning, engineering,
   independent verification, review and bounded repairs. The orchestrator
   stops at a local patch for human inspection. Preview the queue offline
   with `py -B -m david run --dry-run` and inspect jobs with `py -B -m david status`.
-- **Next milestone** is to demonstrate the complete orchestrator with one
-  live case, then prepare pre-publication checks and PR drafts.
+- The [python-slugify case](README.md#one-real-bug-two-attempts) demonstrated
+  the orchestrator. The next milestone is pre-publication checks and PR drafts.
 - This roadmap gives context for the user's current request. It does not
   authorize running live batches, pushing branches, or posting to GitHub.
 
@@ -56,7 +56,7 @@ implementation, and review. Keep these responsibilities separate.
 6. **Orchestration** — `david.py` selects ranked jobs, rechecks availability
    and requires matching verification and approval. `orchestration/state.py`
    stores job state, model checkpoints and reported usage in the ignored
-   `workspace/orchestration/state.sqlite3`. See the engineering README for limits.
+   `workspace/orchestration/state.sqlite3`. See [Engineering decisions](README.md#engineering-decisions) for limits.
 7. **Publishing (planned)** —
    Only verified and approved changes should reach the host-side publisher.
    Recheck upstream status and contribution rules before opening a PR. Record
