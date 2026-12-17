@@ -83,7 +83,7 @@ entirely skipped samples and setup failures block inference. See the
 `preflight` section of the agent's `result.json` for the environment and
 sample counts or failure reason. The model catalog may be queried before
 setup. A successful probe starts a clean agent session. Independent patch
-verification still requires a trusted verification plan.
+verification uses a controller-generated plan or a trusted local JSON plan.
 
 ### Python dependency preparation
 
@@ -248,9 +248,58 @@ token counts, tool-call count and model summary. David captures the full
 incomplete run can leave a partial patch. Review all patches as untrusted.
 The model's summary and the presence of a diff do not establish test success.
 
+## Automatic verification plans
+
+Use `engineering.plan` to preview a plan without opening a model session,
+installing dependencies or starting Docker. It fetches the pinned Git tree.
+For an evaluated issue, David reads the local evaluation database in
+read-only mode and uses its recorded commit. Only completed `READY`
+evaluations qualify. The Laravel example is a benchmark.
+
+```powershell
+& $python -B -m engineering.plan --repo laravel/framework --issue 54401
+& $python -B -m engineering.plan --repo $repo --commit $sha --task "In src/calc.py the count returns 3 instead of 2. See tests/test_calc.py." --output .\plan.json
+```
+
+The optional output path must be new. To generate a plan and run an
+engineering assignment with your saved model, choose one of these commands.
+Both use model quota if planning and preflight succeed.
+
+```powershell
+& $python -B -m engineering.agent --repo $repo --issue $number
+& $python -B -m engineering.agent --repo $repo --commit $sha --task $task --auto-plan
+```
+
+Use the usual runtime, dependency and PostgreSQL options. A plain
+`--task` still runs without verification unless you supply `--auto-plan`
+or `--verify-plan`. David saves `plan.json` in the run directory before
+preflight, runs the targeted command on the original, gives the agent the
+allowed files and runs independent verification after the session closes.
+Generated plans are bound to the repository, commit and runtime.
+
+- David matches evaluation evidence or paths in the task against regular
+  files in the pinned tree. It prefers cited tests, then matching filenames.
+  A new regression goes beside the selected test. A separate module stage
+  runs when the related group contains 2 to 32 files and is smaller than
+  the full set. David checks source syntax as well.
+- Python uses pytest. Simple GitHub Actions and GitLab CI steps can select
+  the `tests` directory if it contains all recognized tests, or enable
+  fixed Ruff and Black checks. PHP uses PHPUnit with the project configuration
+  or the `tests` directory. David never copies shell commands from CI.
+  Custom runners, matrix jobs and other runtimes need a manual plan.
+- The original failure must be identifiable before the fix. David recognizes
+  literal equality assertions, numeric return mismatches, specific exception
+  messages and SQLSTATE codes. If ambiguous, supply a known JUnit failure
+  fragment with `--expected-failure`. If scope or tests are unclear, use a
+  task naming exact paths or a trusted manual plan. No fallback accepts an
+  arbitrary failing test.
+- A generated plan earns at most partial coverage if full discovery omits
+  a selected existing test or fails to discover the new passing regression.
+  A generated plan alone establishes neither reproduction nor PR eligibility.
+
 ## Independent verification
 
-Use a trusted local JSON plan for each assigned bug. Python runs commands
+For custom projects, supply a trusted local JSON plan. Python runs commands
 as argument vectors in disposable offline containers. Never accept a test
 plan from a checkout, patch or model. The verifier makes no model requests.
 This example uses pytest on the pagination project. Replace the file names,
@@ -415,7 +464,7 @@ simulated model responses and require no Copilot credits.
 
 ```powershell
 $python = '.\.venv\Scripts\python.exe'
-$tests = 'discovery.test_contributor_resume', 'evaluate.test_evaluate_repos', 'engineering.test_sandbox', 'engineering.test_tools', 'engineering.test_postgres', 'engineering.test_agent', 'engineering.test_verification', 'engineering.test_environment'
+$tests = 'discovery.test_contributor_resume', 'evaluate.test_evaluate_repos', 'engineering.test_sandbox', 'engineering.test_tools', 'engineering.test_postgres', 'engineering.test_agent', 'engineering.test_verification', 'engineering.test_environment', 'engineering.test_plan'
 & $python -B -m unittest @tests
 $env:DAVID_DOCKER_TEST = '1'
 & $python -B -m unittest @tests

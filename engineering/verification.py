@@ -31,8 +31,16 @@ class Plan:
     full: list[str] | None = None
     quality: dict[str, list[str]] = field(default_factory=dict)
     budgets: dict[str, int] = field(default_factory=dict)
+    repository: str | None = None
+    commit: str | None = None
+    runtime: str | None = None
 
     def __post_init__(self):
+        if any(value is not None for value in (self.repository, self.commit, self.runtime)):
+            if (not isinstance(self.repository, str) or not self.repository
+                    or not isinstance(self.commit, str) or not re.fullmatch("[0-9a-f]{40}", self.commit)
+                    or not isinstance(self.runtime, str) or not self.runtime):
+                raise ValueError("Incomplete verification plan identity")
         if not isinstance(self.sources, list) or not self.sources:
             raise ValueError("Specify allowed implementation files")
         _path(self.test)
@@ -62,6 +70,11 @@ class Plan:
                 raise ValueError(f"{name} requires one {{junit}} report path")
         if self.test not in self.regression:
             raise ValueError("Run the new test file directly in the regression command")
+
+    def check_target(self, repository, commit, runtime):
+        if self.repository is not None and (self.repository.casefold() != repository.casefold()
+                or self.commit != commit or runtime not in ("auto", self.runtime)):
+            raise ValueError("Verification plan belongs to a different repository, commit or runtime")
 
     def commands(self):
         yield "regression", self.regression
@@ -280,6 +293,13 @@ def verify(fresh, patch, plan, environment, *, cache=None):
                 return finish("REGRESSION", f"{name} introduced failures or lost coverage")
             elif name == "full" and not any(after["tests"].get(k) == "passed" for k in before["tests"]):
                 return finish("PARTIAL", "No existing tests passed in the full suite")
+            elif name == "full" and plan.repository is not None:
+                expected = stages[0]["after"]["tests"].keys()
+                if any(after["tests"].get(k) != "passed" or k in before["tests"] for k in expected):
+                    return finish("PARTIAL", "Full suite did not discover the new passing regression")
+                for earlier in stages[1:-1]:
+                    if earlier["before"]["tests"].keys() - before["tests"].keys():
+                        return finish("PARTIAL", "Full suite omitted selected existing tests")
         if plan.full is None:
             return finish("PARTIAL", "No full suite configured")
         return finish("VERIFIED", "Regression fixed and no existing tests regressed")

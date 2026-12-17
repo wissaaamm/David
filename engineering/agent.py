@@ -10,7 +10,7 @@ from dataclasses import asdict
 from pathlib import Path
 from tempfile import mkdtemp
 
-from engineering import environment, runner
+from engineering import environment, plan as planning, runner, verify
 from engineering.providers import Provider, select_model
 from engineering.sandbox import IMAGES
 
@@ -68,14 +68,29 @@ async def execute(provider: Provider, args, requested, runs=RUNS, *, effort=None
         details = {}
     report["preflight"] = details
     started = False
+
+    def planner(tree, selection, blob):
+        if args.auto_plan:
+            args.plan = planning.from_tree(args, tree, selection, blob, args.evaluation)
+        args.plan.check_target(args.repo, args.commit, selection.runtime)
+        planning.save(args.plan, directory / "plan.json")
+        return args.plan
+
+    planning_enabled = getattr(args, "auto_plan", False) or getattr(args, "plan", None)
     try:
         with runner.agent_session(args.repo, args.commit, args.runtime,
                                   profile=args.deps, postgres=args.postgres, details=details,
                                   refresh=getattr(args, "refresh_deps", False),
-                                  targeted=getattr(args, "targeted", None)) as agent:
+                                  planner=planner if planning_enabled else None) as agent:
+            task = args.task
+            if planning_enabled:
+                task += (f"\nCreate the regression in a new file {args.plan.test}. "
+                         f"Only edit these implementation files: {', '.join(args.plan.sources)}. "
+                         "Leave existing tests and test configuration unchanged. "
+                         "Observe the regression failing for the reported reason before fixing it.")
             started = True
             try:
-                result = await provider.run(model, args.task, agent.call)
+                result = await provider.run(model, task, agent.call)
                 report.update(asdict(result))
             finally:
                 patch = agent.call("get_diff", {})
@@ -102,27 +117,38 @@ async def main(argv=None):
     actions.add_argument("--list-models", action="store_true")
     actions.add_argument("--check-model", action="store_true")
     actions.add_argument("--task", help="One engineering assignment for the selected model")
+    actions.add_argument("--issue", type=int, help="Plan, fix and verify one locally evaluated READY issue")
     parser.add_argument("--repo", help="Public GitHub owner/repository")
     parser.add_argument("--commit", help="Full commit SHA")
     parser.add_argument("--runtime", choices=["auto", *IMAGES], default="auto")
     parser.add_argument("--deps", choices=environment.PROFILES, default="auto")
     parser.add_argument("--refresh-deps", action="store_true", help="Refresh the cached Python wheels")
     parser.add_argument("--postgres", action="store_true")
-    parser.add_argument("--verify-plan", type=Path, help="Trusted local JSON test plan for independent replay")
-    parser.add_argument("--no-cache", action="store_true", help="Bypass baseline reuse with --verify-plan")
+    plans = parser.add_mutually_exclusive_group()
+    plans.add_argument("--verify-plan", type=Path, help="Trusted local JSON test plan for independent replay")
+    plans.add_argument("--auto-plan", action="store_true", help="Generate a verification plan for --task")
+    parser.add_argument("--expected-failure", help="Original failure fragment for automatic planning")
+    parser.add_argument("--no-cache", action="store_true", help="Bypass verification baseline reuse")
     args = parser.parse_args(argv)
-    if args.task is not None and not all((args.task.strip(), args.repo, args.commit)):
-        parser.error("A task requires --repo, --commit and nonempty --task")
-    if args.verify_plan and not args.task or args.no_cache and not args.verify_plan:
-        parser.error("--verify-plan requires a task and --no-cache requires --verify-plan")
-    try:
+    if args.issue is not None:
         if args.verify_plan:
-            from engineering import verify
-            plan = verify.load_plan(args.verify_plan)
-            args.targeted = plan.targeted
-            args.task += (f"\nCreate the regression in a new file {plan.test}. "
-                          f"Only edit these implementation files: {', '.join(plan.sources)}. "
-                          "Leave existing tests and test configuration unchanged.")
+            parser.error("--issue automatically generates a plan. Use --task for a manual plan")
+        args.auto_plan = True
+    if args.task is not None or args.issue is not None:
+        if not args.repo:
+            parser.error("Supply --repo for an engineering assignment")
+    elif args.verify_plan or args.auto_plan:
+        parser.error("Verification requires an engineering assignment")
+    if args.no_cache and not (args.verify_plan or args.auto_plan):
+        parser.error("--no-cache requires verification")
+    if args.expected_failure is not None and not args.auto_plan:
+        parser.error("--expected-failure requires automatic planning")
+    try:
+        if args.issue is not None or args.task is not None:
+            args.evaluation = planning.assignment(args)
+        if args.verify_plan:
+            args.plan = verify.load_plan(args.verify_plan)
+            args.plan.check_target(args.repo, args.commit, args.runtime)
         args.provider, requested, effort = settings(args)
         if not args.list_models and not requested:
             parser.error("Choose a model with --model or engineering.local.toml")
@@ -137,8 +163,9 @@ async def main(argv=None):
         details = {}
         async with connect() as provider:
             directory = await execute(provider, args, requested, effort=effort, details=details)
-        if args.verify_plan and not verify.repository(args, plan, directory / "changes.patch",
-                                                      directory, expected=details):
+        if (args.verify_plan or args.auto_plan) and not verify.repository(
+            args, args.plan, directory / "changes.patch", directory, expected=details
+        ):
             raise SystemExit(1)
     except (ImportError, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         parser.exit(1, f"Engineering failed: {error or type(error).__name__}\n")

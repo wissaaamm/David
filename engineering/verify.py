@@ -55,12 +55,14 @@ def repository(args, plan, path, directory, *, expected=None):
     environment = dict(repository=args.repo, commit=args.commit, runtime=args.runtime,
                        profile=args.deps, postgres=args.postgres)
     try:
+        plan.check_target(args.repo, args.commit, args.runtime)
         with path.open("rb") as stream:
             patch = stream.read(sandbox.MAX_OUTPUT + 1)
         split_patch(patch, plan)
         with verification_slot(use_cache=not args.no_cache) as cache:
             details = {}
             with runner.prepared_repository(**environment, details=details) as (fresh, digest):
+                plan.check_target(args.repo, args.commit, details["runtime"])
                 identity = dict(environment, runtime=details["runtime"], profile=details["profile"],
                                 images=details["images"], dependencies_sha256=digest)
                 if expected is not None:

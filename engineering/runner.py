@@ -76,19 +76,27 @@ def checkout(repository, commit):
         yield directory
 
 
-def inspect_tree(directory, commit, repository, runtime, profile):
+def tree_entries(directory, commit, *, recursive=False):
+    """Bound Git output before decoding paths. Keep non-files for collision checks."""
     git = ["git", "-C", str(directory)]
-    with subprocess.Popen([*git, "ls-tree", "-z", commit], env=_git_env(),
+    limit = (8 if recursive else 2) * 1024 * 1024
+    with subprocess.Popen([*git, "ls-tree", "-rtz" if recursive else "-z", commit], env=_git_env(),
                           stdout=subprocess.PIPE) as process:
         try:
-            listing = process.stdout.read(2 * 1024 * 1024 + 1)
-            if len(listing) > 2 * 1024 * 1024 or process.wait(timeout=10):
-                raise ValueError("Invalid or oversized root tree")
+            listing = process.stdout.read(limit + 1)
+            if len(listing) > limit or process.wait(timeout=10):
+                raise ValueError("Invalid or oversized Git tree")
         finally:
             if process.poll() is None:
                 process.kill()
-    files = {line.split(b"\t", 1)[1].decode("utf-8", "replace") for line in listing.split(b"\0")
-             if line.startswith((b"100644 blob ", b"100755 blob "))}
+    return {line.split(b"\t", 1)[1].decode("utf-8", "surrogateescape"):
+            line.startswith((b"100644 blob ", b"100755 blob "))
+            for line in listing.split(b"\0") if line}
+
+
+def inspect_tree(directory, commit, repository, runtime, profile):
+    git = ["git", "-C", str(directory)]
+    files = {path for path, regular in tree_entries(directory, commit).items() if regular}
     selection = environment.detect(files, repository, runtime, profile)
 
     def blob(path):
@@ -120,7 +128,7 @@ def _composer(selection, blob):
 
 @contextmanager
 def prepared_repository(repository, commit, runtime="auto", *, profile="auto", postgres=False,
-                        details=None, refresh=False):
+                        details=None, refresh=False, on_tree=None):
     """Fetch and resolve once, then open independent sessions over identical inputs."""
     environment.validate(repository, runtime, profile)
     if details is None:
@@ -129,6 +137,8 @@ def prepared_repository(repository, commit, runtime="auto", *, profile="auto", p
         selection, blob = inspect_tree(directory, commit, repository, runtime, profile)
         runtime, profile = selection.runtime, selection.profile
         details.update(asdict(selection))
+        if on_tree is not None:
+            on_tree(directory, selection, blob)
         images = image_ids(runtime, postgres)
         details["images"] = images
         bundle = None
@@ -166,13 +176,19 @@ def repository_session(repository, commit, runtime, *, profile=None, postgres=Fa
 
 @contextmanager
 def agent_session(repository, commit, runtime="auto", *, profile="auto", postgres=False,
-                  details=None, refresh=False, targeted=None):
+                  details=None, refresh=False, targeted=None, planner=None):
     """Expose only AgentTools.call to the model, keeping setup and export trusted."""
     from engineering.preflight import check
     if details is None:
         details = {}
+
+    def prepare_tests(directory, selection, blob):
+        nonlocal targeted
+        if planner is not None:
+            targeted = planner(directory, selection, blob).targeted
+
     with prepared_repository(repository, commit, runtime, profile=profile, postgres=postgres,
-                             details=details, refresh=refresh) as (fresh, _):
+                             details=details, refresh=refresh, on_tree=prepare_tests) as (fresh, _):
         with fresh() as probe:
             check(probe, details, postgres=postgres, targeted=targeted)
         with fresh() as session:

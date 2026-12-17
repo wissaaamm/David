@@ -120,15 +120,18 @@ def main(argv=None):
                 selection, _ = runner.inspect_tree(tree, args.commit, args.repo, args.runtime, args.deps)
                 details.update(asdict(selection), status="DETECTED")
         else:
-            targeted = None
+            plan = None
             if args.plan:
                 from engineering.verify import load_plan
-                targeted = load_plan(args.plan).targeted
+                plan = load_plan(args.plan)
+                plan.check_target(args.repo, args.commit, args.runtime)
             with runner.prepared_repository(args.repo, args.commit, args.runtime, profile=args.deps,
                                             postgres=args.postgres, refresh=args.refresh_deps,
                                             details=details) as (fresh, _):
+                if plan:
+                    plan.check_target(args.repo, args.commit, details["runtime"])
                 with fresh() as session:
-                    check(session, details, postgres=args.postgres, targeted=targeted)
+                    check(session, details, postgres=args.postgres, targeted=plan.targeted if plan else None)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         details.update(status="BLOCKED", reason=str(error)[:1000])
     print(json.dumps(details, indent=2))

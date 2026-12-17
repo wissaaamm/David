@@ -122,6 +122,15 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(self.patches, [TEST, PATCH, b"", SOURCE, b"", SOURCE, b"", PATCH])
         self.assertEqual([s["budget_seconds"] for s in result["stages"]], [30, 120, 300, 900])
         self.assertEqual(self.sessions[-1].seconds, 1200)
+
+    def test_generated_plan_requires_full_discovery(self):
+        plan = replace(PLAN, repository="org/repo", commit="a"*40, runtime="python", module=None)
+        both = report().replace(b"</testsuite>", b'<testcase classname="app" name="new"/></testsuite>')
+        for targeted, full, status in ((report(), both, "VERIFIED"), (report(), report(), "PARTIAL"),
+                                       (report("extra"), both, "PARTIAL")):
+            with self.subTest(status=status, targeted=targeted):
+                result = self.run_plan([FAIL, PASS, targeted, targeted, report(), full], plan)
+                self.assertEqual(result["status"], status)
         self.assertEqual(self.sessions[0].run_command.call_args.kwargs["timeout"], 30)
 
     def test_regression_gate(self):
