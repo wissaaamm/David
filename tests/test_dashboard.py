@@ -80,6 +80,25 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(data.snapshot(self.root)["runs"][0]["approved"], 2)
         self.assertEqual(self.engineer.await_count, 2)
 
+    def test_target_retries_preflight_once_but_never_replays_model_calls(self):
+        self.add("preflight", "pending", "answered")
+        with state(self.path) as db:
+            for name in ("preflight", "pending", "answered"):
+                log = Target(db, Options())
+                log.claim("org/" + name, READY["issue_number"], SHA)
+                log.artifacts(Path("run-" + name))
+                if name != "preflight":
+                    log.begin("engineering", 1, [name])
+                    if name == "answered":
+                        log.finish({}, USAGE)
+                log.outcome("BLOCKED", "setup failed")
+                log.end("BLOCKED", "stopped")
+        self.assertEqual(data.snapshot(self.root)["queue"]["ready"], 1)
+        self.engineer.side_effect = RuntimeError("still missing dependency")
+        self.assertEqual(self.run_for(target_patches=3), "EXHAUSTED")
+        self.engineer.assert_awaited_once()
+        self.assertEqual(self.engineer.await_args.args[2], "org/preflight")
+
     def test_interruption_never_replays_uncertain_calls(self):
         with state(self.path) as db:
             log = Target(db, Options())
@@ -91,7 +110,7 @@ class DashboardTests(unittest.TestCase):
 
     def test_target_cli_starts_with_ready_and_stops_before_discovery(self):
         self.add("one")
-        with patch.object(repos, "discover") as discover:
+        with patch.object(repos, "discover") as discover, patch.object(david.runner, "image_ids"):
             self.assertEqual(david.main(["run", "--target-patches", "1"], root=self.root), 0)
             discover.assert_not_called()
         config = data.snapshot(self.root)["runs"][0]["config"]
@@ -106,6 +125,12 @@ class DashboardTests(unittest.TestCase):
             discover.assert_called_once()
         self.engineer.assert_not_called()
 
+    def test_cli_requires_runtime_image_before_any_screening(self):
+        with patch.object(david.runner, "image_ids", side_effect=OSError("docker offline")), \
+                patch.object(david, "run_target") as run:
+            self.assertEqual(david.main(["run", "--target-patches", "3"], root=self.root), 1)
+            run.assert_not_called()
+
     def test_existing_queue_before_discovery_even_after_skipped_issue(self):
         self.add("taken")
         self.eligible.side_effect = ["assigned", None]
@@ -118,6 +143,37 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(self.engineer.await_args.args[2], "org/second")
         discover.assert_not_called()
         self.client.search_prs.assert_not_called()
+
+    def test_three_patch_target_skips_unsupported_languages_without_spending_evaluation_budget(self):
+        self.add("go-candidate")
+        with closing(evaluation.open_state(self.root / "workspace/evaluation/state.sqlite3")) as db, db:
+            unsupported = READY | report() | {"evidence": [{
+                "path": "calc.go", "start": 1, "end": 2, "explanation": "Incorrect result",
+            }]}
+            evaluation.store_evaluation(db, "org/go-candidate", True, "", [unsupported])
+        names = ["go-only", "first", "second", "third"]
+        repos.write_links(self.repo_file, ["https://github.com/org/" + name for name in names])
+        with patch.object(david, "GitHubEvidence") as github, patch.object(david, "Screener"), \
+                patch.object(evaluation, "evaluate_repository", return_value=("ready", [READY | report()])) as screen, \
+                state(self.path) as db:
+            github.return_value.metadata.side_effect = [
+                {"primaryLanguage": {"name": "Go"},
+                 "languages": {"nodes": [{"name": "Go"}, {"name": "Python"}]}},
+                *[{"primaryLanguage": {"name": "Python"}}] * 3,
+            ]
+            config = Options(target_patches=3, max_repos=3, discover_repos=False, discover_contributors=False)
+            self.assertEqual(asyncio.run(david.run_target(self.root, db, config)), "COMPLETED")
+            self.assertEqual(db.execute("SELECT done FROM screenings WHERE repo='org/go-only'").fetchone()[0], -1)
+        self.assertEqual([call.args[0] for call in screen.call_args_list],
+                         ["org/first", "org/second", "org/third"])
+        self.assertEqual([call.args[2] for call in self.engineer.await_args_list],
+                         ["org/first", "org/second", "org/third"])
+        snap = data.snapshot(self.root)
+        self.assertEqual(snap["runs"][0]["approved"], 3)
+        self.assertEqual(snap["runs"][0]["screened"], 3)
+        self.assertFalse(repos.read_repo_flags(self.repo_file)["org/go-only"][1])
+        self.assertEqual(next(i for i in snap["queue"]["issues"] if i["repo"] == "org/go-candidate")["status"],
+                         "NEEDS_MANUAL_PLAN")
 
     def test_failed_post_scan_keeps_new_repository_available_for_engineering(self):
         with patch.object(david, "Screener"), patch.object(repos, "discover",

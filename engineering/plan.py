@@ -3,6 +3,7 @@
 import argparse
 from contextlib import closing
 from dataclasses import asdict
+from datetime import date, datetime
 import json
 from pathlib import Path, PurePosixPath
 import re
@@ -10,15 +11,18 @@ import sqlite3
 import subprocess
 
 from engineering import environment, reproduction, runner, sandbox
-from engineering.verification import Plan
+from engineering.verification import PYTEST_MAIN, Plan
 
 
 STATE = runner.ROOT / "workspace" / "evaluation" / "state.sqlite3"
+AUTOMATIC_RUNTIMES = {"python": ".py", "php": ".php"}
 SAFE_PATH = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)*")
 EXCLUDED = {"vendor", "node_modules", "dist", "build", "docs", "fixtures", "examples",
             "migrations", "__pycache__", "scripts", "tools"}
 NUMBER = r"-?\d+(?:\.\d+)?"
 VALUE = rf"""(?:{NUMBER}|True|False|None|'[^'\n]{{0,60}}'|"[^"\n]{{0,60}}")"""
+DATETIME_RESULT = re.compile(r"\breturns?\s+datetime\.(date|datetime)\("
+                             r"(\d+(?:\s*,\s*\d+){2,6})\)", re.I)
 
 
 def candidate(repo, number, commit=None, *, state=STATE):
@@ -85,6 +89,24 @@ def failure(report, override=None):
             if len(got) == len(wanted) == 1:
                 pairs = [(got[0], wanted[0])]
         matches = {f"assert {a} == {b}" for a, b in pairs if a != b}
+    if not matches:
+        # Datetime results cannot be represented by the scalar reproduction
+        # schema. Derive pytest's equality message from concrete reported values.
+        results = []
+        for description in (actual, report.get("expected", "")):
+            values = set()
+            for kind, arguments in DATETIME_RESULT.findall(description):
+                constructor = datetime if kind.lower() == "datetime" else date
+                try:
+                    value = constructor(*(int(part) for part in arguments.split(",")))
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                values.add(repr(value))
+            results.append(values)
+        if all(len(values) == 1 for values in results):
+            got, wanted = (values.pop() for values in results)
+            if got != wanted:
+                matches.add(f"assert {got} == {wanted}")
     if len(matches) != 1:
         raise ValueError("No unique failure signature. Supply --expected-failure from the original bug")
     return matches.pop()
@@ -100,6 +122,27 @@ def _implementation(path):
     return (not _test(path) and path.name not in {"conftest.py", "setup.py", "manage.py", "bootstrap.php"}
             and not any(p.lower() in {"test", "tests", "spec", "specs", "__tests__", "testing"}
                         for p in path.parts))
+
+
+def candidate_runtime(report, requested="auto"):
+    """Use cited implementation paths to select an automatic planner."""
+    runtimes = set()
+    for ref in report.get("evidence") or ():
+        if not isinstance(ref, dict) or not isinstance(ref.get("path"), str):
+            continue
+        name = ref["path"]
+        path = PurePosixPath(name)
+        if not SAFE_PATH.fullmatch(name) or EXCLUDED.intersection(name.lower().split("/")):
+            continue
+        if not _implementation(path):
+            continue
+        for runtime, extensions in environment.EXTENSIONS.items():
+            if path.suffix in extensions:
+                runtimes.add(runtime)
+    if len(runtimes) != 1:
+        return None
+    runtime = runtimes.pop()
+    return runtime if runtime in AUTOMATIC_RUNTIMES and requested in ("auto", runtime) else None
 
 
 def _hints(report, files, suffix):
@@ -175,7 +218,7 @@ def _ci(entries, blob):
 
 
 def generate(repo, commit, runtime, entries, blob, report, *, expected_failure=None, profile=None):
-    if runtime not in {"python", "php"}:
+    if runtime not in AUTOMATIC_RUNTIMES:
         raise ValueError(f"Automatic plans do not yet support {runtime}. Supply a trusted manual plan")
     python = runtime == "python"
     sources, test, target, module, tests = _select(report, entries, python)
@@ -184,7 +227,7 @@ def generate(repo, commit, runtime, entries, blob, report, *, expected_failure=N
     else:
         signature = failure(report, expected_failure)
     if python:
-        base = ["python", "-m", "pytest", "-q", "--junitxml={junit}"]
+        base = ["python", "-c", PYTEST_MAIN, "-q", "--junitxml={junit}"]
         full = base.copy()
         ci = _ci(entries, blob)
         if ci.intersection({"pytest tests", "pytest -q tests"}) and all(p.startswith("tests/") for p in tests):

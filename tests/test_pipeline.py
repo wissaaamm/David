@@ -211,6 +211,45 @@ class PipelineTests(unittest.TestCase):
             check("Expected 2, got 3")
 
     @unittest.skipUnless(os.getenv("DAVID_DOCKER_TEST") == "1", "requires local Docker")
+    def test_three_patch_target_runs_verification_and_review_after_planning_block(self):
+        # Real Git trees, planning, sandbox and verifier. No external providers.
+        trees = {}
+        for n in range(4):
+            repo = f"org/project-{n}"
+            tree = trees[repo] = self.root / f"fixture-{n}"
+            sha = write_tree(tree, {
+                "src/calc.py": f"value = {n + 3}\n",
+                "tests/test_calc.py": "from calc import value\ndef test_positive(): assert value > 0\n",
+            })
+            self.add(repo, commit=sha, actual=f"The function returns {n + 3}." if n else "Unexpected output.")
+        provider = AsyncMock()
+        provider.list_models.return_value = [Model("gemini-4-hydrogen-low", "Small", "low")]
+
+        async def solve(model, task, call):
+            call("edit_file", dict(path="tests/test_calc_regression.py",
+                                   content="from calc import value\ndef test_bug(): assert value == 2\n"))
+            call("edit_file", dict(path="src/calc.py", content="value = 2\n"))
+            return ModelResult("fixed", 2, 50, 10)
+
+        provider.run.side_effect = solve
+        with patch.object(runner, "checkout", side_effect=lambda repo, sha: nullcontext(trees[repo])), \
+             patch.object(agent, "connection") as connect, \
+             patch("engineering.review.shutil.which", return_value="codex"), \
+             patch("engineering.review.Codex") as client, \
+             patch.object(verify, "verification_slot", partial(verify.verification_slot, root=self.root)):
+            connect.return_value.__aenter__.return_value = provider
+            client.return_value.model = "strong"
+            client.return_value.usage = USAGE
+            client.return_value.ask.return_value = APPROVAL
+            output = self.invoke("run", "--target-patches", "3", "--no-discover-repos", "--no-discover-contributors")
+        self.assertIn("BLOCKED No unique failure signature", output)
+        self.assertIn("3/3 approved", output)
+        self.assertEqual(provider.run.await_count, 3)
+        self.assertEqual(client.return_value.ask.call_count, 3)
+        for result in (self.root / "workspace/engineering").glob("*/verification.json"):
+            self.assertTrue(json.loads(result.read_text())["verified"])
+
+    @unittest.skipUnless(os.getenv("DAVID_DOCKER_TEST") == "1", "requires local Docker")
     def test_pause_before_repair_then_resume_reverify_and_approve(self):
         tree = self.root / "tree"
         sha = write_tree(tree, FILES)

@@ -9,7 +9,7 @@ REQUIREMENTS = ("requirements.txt", "requirements-test.txt", "requirements-tests
                 "requirements-dev.txt", "test-requirements.txt")
 MARKERS = {
     "python": ("pyproject.toml", *REQUIREMENTS, "setup.py", "setup.cfg", "Pipfile",
-               "poetry.lock", "uv.lock", "pytest.ini", ".python-version"),
+               "poetry.lock", "uv.lock", "pytest.ini", "tox.ini", ".python-version"),
     "php": ("composer.json", "composer.lock", "phpunit.xml", "phpunit.xml.dist"),
     "node": ("package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock"),
     "java": ("pom.xml", "build.gradle", "build.gradle.kts"),

@@ -40,7 +40,9 @@ def _launch(name, image, *, options=(), seconds=SESSION_SECONDS):
     args = [*_policy(name), "--workdir", WORKDIR]
     for path, size in [(WORKDIR, "1g"), ("/tmp", "256m"), ("/home/agent", "128m"),
                        ("/build", "512m")]:
-        args.extend(["--tmpfs", f"{path}:rw,nosuid,nodev,uid=10001,gid=10001,mode=0700,size={size}"])
+        # Native wheels and compiled test binaries cannot load from a noexec mount.
+        execution = "exec" if path == "/build" else "noexec"
+        args.extend(["--tmpfs", f"{path}:rw,nosuid,nodev,{execution},uid=10001,gid=10001,mode=0700,size={size}"])
     return [*args, *options, image, "/bin/sleep", str(seconds)]
 
 

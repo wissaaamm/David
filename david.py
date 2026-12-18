@@ -18,18 +18,24 @@ from evaluate.inspection import Codex, validate_json
 from orchestration.state import BudgetStop, Journal, state
 
 
-def queue(path, db, retry_blocked=False):
+def queue(path, db, retry_blocked=False, *, runtime="auto", retry_preflight=False):
     """Read the evaluator's committed records, never parse the Markdown report."""
     if not path.exists():
         return []
     history = {}
     approved = set()
+    preflight = set()
     if db is not None:
-        for row in db.execute("SELECT lower(repo),issue,sha,status FROM jobs"):
-            repo, number, sha, status = row
+        for repo, number, sha, status, unstarted in db.execute("""
+            SELECT lower(repo),issue,sha,status,
+                   directory IS NOT NULL AND NOT EXISTS (SELECT 1 FROM calls WHERE job=jobs.id)
+            FROM jobs
+        """):
             history[repo, number, sha] = status
             if status == "APPROVED":
                 approved.add((repo, number))
+            elif retry_preflight and status == "BLOCKED" and unstarted:
+                preflight.add((repo, number, sha))
     ready = []
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as source:
         for repo, number, raw in source.execute("""
@@ -46,12 +52,17 @@ def queue(path, db, retry_blocked=False):
                     continue
                 if not report.get("evidence"):
                     continue
+                if plan.candidate_runtime(report, runtime) is None:
+                    continue
             except ValueError:
                 continue
-            status = history.get((repo.lower(), number, report["commit"]))
+            key = repo.lower(), number, report["commit"]
+            status = history.get(key)
             if (repo.lower(), number) in approved:
                 continue
-            if status not in (None, "RUNNING", "PAUSED") and not (retry_blocked and status == "BLOCKED"):
+            if status == "BLOCKED" and key in preflight:
+                status = "PREFLIGHT"
+            elif status not in (None, "RUNNING", "PAUSED") and not (retry_blocked and status == "BLOCKED"):
                 continue
             ready.append((repo, report, status))
     return sorted(ready, key=lambda item: (item[2] is None, evaluation.ranking(item[:2])))
@@ -77,14 +88,14 @@ class Screener:
         return answer
 
 
-def screen(root, args, github, journal, *, only=None):
+def screen(root, args, github, journal, *, only=None, metadata=None):
     directory = root / "workspace" / "evaluation"
     directory.mkdir(parents=True, exist_ok=True)
     repo_file = root / "repos.md"
     with closing(evaluation.open_state(directory / "state.sqlite3")) as db:
         done, failures, _, ready = evaluation.run_batch(
             db, read_repos(repo_file), 1 if only else args.evaluate, github, Screener(journal, args.evaluation_model),
-            directory, root / "data" / "final-candidates.md", repo_file, only=only)
+            directory, root / "data" / "final-candidates.md", repo_file, only=only, metadata=metadata)
     print(f"Evaluated {done} repositories, {failures} pending retry, {ready} READY")
     return failures
 
@@ -96,6 +107,22 @@ def eligibility(github, repo, number):
     return availability(github.issue(repo, number))
 
 
+def supports_automatic_runtime(metadata, requested):
+    """Unknown language metadata leaves the existing evaluation path available."""
+    primary = metadata.get("primaryLanguage")
+    languages = metadata.get("languages")
+    supported = set(plan.AUTOMATIC_RUNTIMES) if requested == "auto" else {requested}
+    if isinstance(primary, dict) and isinstance(primary.get("name"), str):
+        # A Go or Rust repository may contain a few Python utility scripts.
+        # Avoid spending evaluation quota on predominantly unsupported code.
+        return primary["name"].lower() in supported
+    names = set()
+    if isinstance(languages, dict):
+        names.update(entry["name"].lower() for entry in languages.get("nodes") or ()
+                     if isinstance(entry, dict) and isinstance(entry.get("name"), str))
+    return not names or bool(names.intersection(supported))
+
+
 async def engineer(root, args, repo, report, journal):
     number, sha = report["issue_number"], report["commit"]
     current = plan.candidate(repo, number, sha, state=root / "workspace/evaluation/state.sqlite3")
@@ -105,6 +132,10 @@ async def engineer(root, args, repo, report, journal):
                               task=plan.issue_task(repo, number, report), evaluation=report,
                               auto_plan=True, expected_failure=None, review=True,
                               list_models=False, check_model=False)
+    selected = plan.candidate_runtime(report, task.runtime)
+    if selected is None:
+        raise ValueError("The cited implementation needs a manual verification plan")
+    task.runtime = selected
     config = root / "engineering.local.toml"
     if not config.exists() and task.provider is None and task.model is None:
         task.provider, task.model = "agy", "gemini-4-hydrogen"
@@ -135,7 +166,8 @@ async def process(root, args, journal, *, items=None, github=None):
         github = GitHubEvidence(github_client(require_auth=True))
         failed = bool(screen(root, args, github, journal))
     if items is None:
-        items = queue(source, journal.db, args.retry_blocked)
+        items = queue(source, journal.db, args.retry_blocked, runtime=args.runtime,
+                      retry_preflight=bool(args.target_patches))
     if not items:
         print("No pending READY issues. Use --evaluate N to screen more repositories.")
     count = 0
@@ -148,7 +180,7 @@ async def process(root, args, journal, *, items=None, github=None):
             print(f"{label}  {prior or 'NEW'}  {report['confidence']} confidence, {report['fix_size']} fix")
             count += 1
             continue
-        if not prior:
+        if not prior or prior == "PREFLIGHT":
             journal.check("engineering")
         if github is None:
             github = GitHubEvidence(github_client(require_auth=True))
@@ -197,7 +229,8 @@ async def run_target(root, db, config, *, resume=None, control=lambda: "", start
                 SELECT repo,issue FROM run_jobs r JOIN jobs j ON r.job=j.id
                 WHERE r.run=? AND r.status NOT IN ('RUNNING','PAUSED')
             """, (log.run_id,))}
-            items = queue(root / "workspace/evaluation/state.sqlite3", db, config.retry_blocked)
+            items = queue(root / "workspace/evaluation/state.sqlite3", db, config.retry_blocked,
+                          runtime=config.runtime, retry_preflight=True)
             item = next((i for i in items if (i[0].lower(), i[1]["issue_number"]) not in visited), None)
             if item:
                 await process(root, args, log, items=[item], github=github)
@@ -207,9 +240,10 @@ async def run_target(root, db, config, *, resume=None, control=lambda: "", start
 
             log.check("engineering")
             screened = dict(db.execute("SELECT lower(repo),done FROM screenings WHERE run=?", (log.run_id,)))
+            evaluated = sum(done >= 0 for done in screened.values())
             todo = [r for r, (_, done) in flags(root).items() if not done and not screened.get(r.lower())]
             if not todo:
-                if len(screened) < config.max_repos and log.can_expand():
+                if evaluated < config.max_repos and log.can_expand():
                     try:
                         expand(root, client, log)
                     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
@@ -219,11 +253,22 @@ async def run_target(root, db, config, *, resume=None, control=lambda: "", start
                     continue
                 return log.end("EXHAUSTED", "No more eligible issues or queued repositories")
             repo = todo[0]
-            if repo.lower() not in screened and len(screened) >= config.max_repos:
+            if repo.lower() not in screened and evaluated >= config.max_repos:
                 return log.end("LIMIT", "Repository evaluation limit reached")
+            # Language metadata is a cheap prefilter. Pinned source evidence
+            # still determines the runtime and the real plan checks its tree.
+            try:
+                metadata = github.metadata(repo)
+            except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+                metadata = None  # Let evaluation record the failure and its retry state.
+            if metadata is not None and not supports_automatic_runtime(metadata, config.runtime):
+                log.event("screening_skipped", f"{repo}: primary or reported language requires a manual verification plan")
+                db.execute("INSERT OR REPLACE INTO screenings(run,repo,done) VALUES (?,?,-1)",
+                           (log.run_id, repo))
+                continue
             db.execute("INSERT OR IGNORE INTO screenings(run,repo) VALUES (?,?)", (log.run_id, repo))
             log.event("screening", repo)
-            screen(root, args, github, log, only=repo)
+            screen(root, args, github, log, only=repo, metadata=metadata)
             db.execute("UPDATE screenings SET done=1 WHERE run=? AND repo=?", (log.run_id, repo))
         return log.end("COMPLETED", "Patch target reached")
     except Stopped as request:
@@ -247,6 +292,18 @@ def target_options(root, args):
         args.effort = args.effort or "low"
     args.provider, args.model, args.effort = agent.settings(args, config)
     return Options(**{k: v for k, v in vars(args).items() if k in Options.model_fields and v is not None})
+
+
+def check_target_images(config):
+    """Check that a runnable image is available before spending evaluation quota."""
+    runtimes = plan.AUTOMATIC_RUNTIMES if config.runtime == "auto" else (config.runtime,)
+    for runtime in runtimes:
+        try:
+            runner.image_ids(runtime, config.postgres)
+            return
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            continue
+    raise RuntimeError("No usable verification image. Start Docker Desktop and build the selected runtime image")
 
 
 def status(db):
@@ -315,7 +372,9 @@ def main(argv=None, *, root=runner.ROOT):
                 status(db)
                 return 0
             if args.target_patches and not preview:
-                outcome = asyncio.run(run_target(root, db, target_options(root, args)))
+                config = target_options(root, args)
+                check_target_images(config)
+                outcome = asyncio.run(run_target(root, db, config))
                 return int(outcome != "COMPLETED")
             journal = Journal(db, args)
             try:

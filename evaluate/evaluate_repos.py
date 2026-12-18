@@ -88,8 +88,9 @@ def inspect_issue(github, codex, repo, issue, source):
     return report | {"issue_number": issue["number"], "title": issue["title"], "commit": source.commit}
 
 
-def evaluate_repository(repo, github, codex, clone_root, open_source=BareSource):
-    metadata = github.metadata(repo)
+def evaluate_repository(repo, github, codex, clone_root, open_source=BareSource, *, metadata=None):
+    if metadata is None:
+        metadata = github.metadata(repo)
     if any(metadata[key] for key in ("isPrivate", "isArchived", "isDisabled")) or not metadata["hasIssuesEnabled"]:
         return "The repository is unavailable for public issue evaluation.", []
     guide = github.contribution_guide(repo)
@@ -229,7 +230,7 @@ def write_report(state, path):
     return len(candidates), ready
 
 
-def run_batch(state, repos, size, github, codex, clone_root, report_path, repo_file=None, *, only=None):
+def run_batch(state, repos, size, github, codex, clone_root, report_path, repo_file=None, *, only=None, metadata=None):
     if repo_file is None:
         batch = next_repos(state, repos, size)
     else:
@@ -247,7 +248,8 @@ def run_batch(state, repos, size, github, codex, clone_root, report_path, repo_f
                 continue
             logging.info("[%d/%d] Screening %s.", index, len(batch), repo)
             try:
-                reason, reports = evaluate_repository(repo, github, codex, clone_root)
+                reason, reports = evaluate_repository(repo, github, codex, clone_root,
+                                                      metadata=metadata if repo == only else None)
             except (OSError, ValueError, KeyError, subprocess.TimeoutExpired) as exc:
                 logging.error("%s will be retried: %s", repo, exc)
                 store_evaluation(state, repo, False, str(exc), [])

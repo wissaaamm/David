@@ -87,6 +87,8 @@ class GitHubEvidence:
             query($owner: String!, $name: String!) {
               repository(owner: $owner, name: $name) {
                 isPrivate isArchived isDisabled hasIssuesEnabled
+                primaryLanguage { name }
+                languages(first: 10, orderBy: {field: SIZE, direction: DESC}) { nodes { name } }
                 labels(first: 30, query: "bug") { nodes { name } }
               }
             }

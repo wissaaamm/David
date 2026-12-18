@@ -141,6 +141,35 @@ dev = ["ruff"]
                                                  "ruff", "attrs; python_version >= '3.11'"])
         self.assertEqual(len(spec["inputs"]), 4)
 
+    def test_tox_default_test_dependencies_are_static_and_bounded(self):
+        tox = """[tox]
+requires = plugin
+[base]
+deps =
+    pytest>=9
+    pytest-cov
+[testenv]
+deps =
+    {[base]deps}
+    parameterized
+    conditional; python_version < '3.12'
+    -r requirements.txt
+commands = arbitrary-command
+[testenv:lint]
+deps = unrelated
+"""
+        files = {"tox.ini": tox, "requirements.txt": "pytest-cov\n"}
+        selected = environment.detect(set(files), "org/app")
+        self.assertIn("tox.ini", selected.manifests)
+        spec = manifest(**files)
+        self.assertIn("tox.ini", spec["inputs"])
+        self.assertEqual(spec["requirements"], ["pytest-cov", "pytest>=9", "parameterized",
+                                                "conditional; python_version < '3.12'"])
+        for value in ("{env:DEPS}", "{[missing]deps}", "--pre", "pkg @ https://example.invalid",
+                      "-r ../other.txt", "{[base]deps}"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                manifest(**{"tox.ini": tox.replace("pytest>=9", value), "requirements.txt": ""})
+
     def test_unsafe_and_unsupported_inputs_block_before_resolver(self):
         for value in ("--index-url https://example.invalid", "-e .", "-r ../other.txt",
                       "dep @ https://example.invalid/data.whl", "/tmp/pkg", "git+ssh://example",
@@ -255,6 +284,28 @@ def write_tree(root, files):
 
 @unittest.skipUnless(os.getenv("DAVID_DOCKER_TEST") == "1", "requires local Docker")
 class EnvironmentDockerTests(unittest.TestCase):
+    def test_generated_pytest_command_keeps_individual_subtest_outcomes(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sha = write_tree(root, {"test_sub.py": """
+import unittest
+class Example(unittest.TestCase):
+    def test_values(self):
+        for i in range(3):
+            with self.subTest(i=i):
+                assert i != 1
+"""})
+            with runner._snapshot(root, sha, "python") as session:
+                version = session.run_command(["python", "-c", "import pytest; print(pytest.__version__)"])
+                if int(version.output.split(b".")[0]) < 9:
+                    self.skipTest("Requires pytest 9 subtests")
+                record = {}
+                verification.run_check(session, ["python", "-c", verification.PYTEST_MAIN, "-q",
+                                                  "--junitxml={junit}"], 20, record)
+                subtests = {k.split("[")[-1]: v for k, v in record["tests"].items() if "[subtest-" in k}
+                self.assertEqual(subtests, {"subtest-1]": "passed", "subtest-2]": "failed", "subtest-3]": "passed"})
+                self.assertEqual(record["returncode"], 1)
+
     def test_php_preflight_with_live_postgres(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

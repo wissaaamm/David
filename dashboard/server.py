@@ -60,7 +60,7 @@ def environment(root, options):
     if options.postgres:
         checks["PostgreSQL"] = images["postgres"]
     with state(data.database(root), readonly=True) as db:
-        queue = data.discovery(root, db, options.retry_blocked)
+        queue = data.discovery(root, db, options.retry_blocked, options.runtime)
     pending = sum(not r["processed"] for r in queue["repos"])
     checks["Queue"] = bool(queue["ready"] or options.max_repos and (
         pending or options.discover_repos and (queue["contributors"] or

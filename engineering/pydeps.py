@@ -29,8 +29,32 @@ def _requirement(value):
     return value
 
 
+def _tox_dependencies(text):
+    """Read only default test dependencies, never tox commands or plugins."""
+    config = configparser.ConfigParser(interpolation=None, inline_comment_prefixes=("#",))
+    try:
+        config.read_string(text)
+    except configparser.Error as error:
+        raise ValueError("Invalid tox.ini") from error
+    seen = set()
+    for line in config.get("testenv", "deps", fallback="").splitlines():
+        line = line.strip()
+        # Allow a single level of static shared dependency lists.
+        shared = re.fullmatch(r"\{\[([a-zA-Z0-9_.-]+)\]deps\}", line)
+        if shared:
+            section = shared[1]
+            if section in seen:
+                continue
+            if not config.has_option(section, "deps"):
+                raise ValueError("Missing shared tox dependency list")
+            seen.add(section)
+            yield from config.get(section, "deps").splitlines()
+        else:
+            yield line
+
+
 def manifest(files, blob):
-    """Only static PEP 621 metadata and simple root requirements files are supported."""
+    """Read static Python and test dependencies from pinned project files."""
     inputs, requirements = {}, []
 
     def read(path):
@@ -89,9 +113,11 @@ def manifest(files, blob):
         if not re.fullmatch(r"\d{1,2}\.\d{1,2}(?:\.\d{1,3})?", pin):
             raise ValueError("Expected a single numeric .python-version")
         version = ",".join(filter(None, (version, "==" + pin + (".*" if pin.count(".") == 1 else ""))))
-    for path in REQUIREMENTS:
+    for path in (*REQUIREMENTS, "tox.ini"):
         if path in files:
-            for line in read(path).splitlines():
+            text = read(path)
+            lines = _tox_dependencies(text) if path == "tox.ini" else text.splitlines()
+            for line in lines:
                 line = line.partition("#")[0].strip()
                 if not line:
                     continue

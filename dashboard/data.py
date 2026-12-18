@@ -30,18 +30,22 @@ def catalog():
     return dict(default=default, models=models)
 
 
-def discovery(root, db, retry_blocked=False):
+def discovery(root, db, retry_blocked=False, runtime="auto"):
     evaluated = root / "workspace/evaluation/state.sqlite3"
     queue = flags(root)
-    ready = {(repo.lower(), report["issue_number"]) for repo, report, _ in david.queue(evaluated, db, retry_blocked)}
+    ready = {(repo.lower(), report["issue_number"]) for repo, report, _ in
+             david.queue(evaluated, db, retry_blocked, runtime=runtime, retry_preflight=True)}
     outcomes, issues = {}, []
     with state(evaluated, readonly=True) as source:
         if source:
             outcomes = {repo.lower(): reason for repo, reason in source.execute("SELECT repo,reason FROM repositories")}
             for repo, number, raw in source.execute("SELECT repo,issue,report FROM candidates"):
                 report = json.loads(raw)
+                manual = report.get("status") == "READY" and david.plan.candidate_runtime(report, runtime) is None
                 issues.append(dict(repo=repo, number=number, title=report.get("title", ""),
-                                   reason=report.get("reason", ""), status=report.get("status"),
+                                   reason="Manual verification plan required for the cited runtime"
+                                   if manual else report.get("reason", ""),
+                                   status="NEEDS_MANUAL_PLAN" if manual else report.get("status"),
                                    ready=(repo.lower(), number) in ready))
     return dict(repos=[dict(name=name, checked=checked, processed=done,
                             reason=outcomes.get(name.lower(), "")) for name, (checked, done) in queue.items()],
@@ -56,7 +60,7 @@ def history(db):
         rid = row["id"]
         events = [dict(e) for e in db.execute(
             "SELECT * FROM events WHERE run=? ORDER BY id DESC LIMIT 60", (rid,))]
-        screened = db.execute("SELECT count(*) FROM screenings WHERE run=?", (rid,)).fetchone()[0]
+        screened = db.execute("SELECT count(*) FROM screenings WHERE run=? AND done>=0", (rid,)).fetchone()[0]
         runs.append(dict(id=rid, status=row["status"], reason=row["reason"], started=row["started"],
                          ended=row["ended"], config=json.loads(row["config"]), events=events,
                          screened=screened, approved=approved(db, rid), **usage(db, rid)))

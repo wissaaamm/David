@@ -13,13 +13,12 @@ from engineering import environment, runner, sandbox, verification
 
 # Let pytest collect normally so broken imports surface. Limit test execution
 # without turning a repository-provided node ID into a command-line option.
-PYTEST = """
-import pytest, sys
+PYTEST = verification.PYTEST_REPORTER + """
 class Sample:
     @pytest.hookimpl(trylast=True)
     def pytest_collection_modifyitems(self, items):
         del items[3:]
-sys.exit(pytest.main(["-q", "--junitxml=" + sys.argv[1]], plugins=[Sample()]))
+sys.exit(pytest.main(["-q", "--junitxml=" + sys.argv[1]], plugins=[SubtestIds(), Sample()]))
 """
 IMPORT = """
 import importlib, pathlib, re, tomllib

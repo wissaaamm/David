@@ -49,6 +49,25 @@ class SandboxTests(unittest.TestCase):
 
 @unittest.skipUnless(os.getenv("DAVID_DOCKER_TEST") == "1", "requires local Docker")
 class DockerTests(unittest.TestCase):
+    def test_native_library_loads_from_disposable_build_directory(self):
+        with tempfile.TemporaryFile() as stream:
+            with tarfile.open(fileobj=stream, mode="w"):
+                pass
+            stream.seek(0)
+            with sandbox.sandbox("python", stream) as session:
+                compile_result = session.run_command(["sh", "-ec", """
+                    printf 'int sample(void) { return 7; }\n' > /build/sample.c
+                    cc -shared -fPIC /build/sample.c -o /build/sample.so
+                """])
+                self.assertEqual(compile_result.returncode, 0, compile_result.output)
+                check = session.run_command(["python", "-c", """
+import ctypes, os
+assert ctypes.CDLL('/build/sample.so').sample() == 7
+assert os.statvfs('/workspace').f_flag & os.ST_NOEXEC
+assert os.statvfs('/tmp').f_flag & os.ST_NOEXEC
+"""])
+                self.assertEqual(check.returncode, 0, check.output)
+
     def test_runtime_matrix(self):
         with tempfile.TemporaryFile() as stream:
             with tarfile.open(fileobj=stream, mode="w") as archive:

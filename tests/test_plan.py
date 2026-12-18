@@ -127,7 +127,7 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(result.expected_failure, "assert 3 == 2")
         self.assertEqual(result.targeted[-1], "tests/test_calc.py")
         self.assertEqual(result.module[-2:], ["tests/test_calc.py", "tests/test_more.py"])
-        self.assertEqual(result.full, ["python", "-m", "pytest", "-q", "--junitxml={junit}", "tests"])
+        self.assertEqual(result.full, ["python", "-c", plan.PYTEST_MAIN, "-q", "--junitxml={junit}", "tests"])
         self.assertEqual(set(result.quality), {"syntax", "ruff"})
         wider = generate(files=files | {"integration/test_x.py": ""})
         self.assertNotIn("tests", wider.full)
@@ -152,6 +152,16 @@ class PlanTests(unittest.TestCase):
                 generate({"actual": "src/calc.py " + reason})
         result = generate({"actual": "src/calc.py"}, expected_failure="actual result: 45")
         self.assertEqual(result.expected_failure, "actual result: 45")
+
+    def test_datetime_failure_from_concrete_observed_and_expected_results(self):
+        report = dict(REPORT, actual="The function returns datetime.datetime(2026, 5, 3, 0, 0).",
+                      expected="It should return datetime.datetime(2026, 1, 28, 0, 0).")
+        self.assertEqual(generate(report).expected_failure,
+                         "assert datetime.datetime(2026, 5, 3, 0, 0) == datetime.datetime(2026, 1, 28, 0, 0)")
+        with self.assertRaisesRegex(ValueError, "failure signature"):
+            generate(dict(report, actual=report["actual"] + " It also returns datetime.datetime(2026, 6, 3)."))
+        with self.assertRaisesRegex(ValueError, "failure signature"):
+            generate(dict(report, expected="It should return a datetime."))
 
     def test_reject_unsafe_ambiguous_or_missing_evidence(self):
         for path in ("tests/test_calc.py", "tests/helper.py", "../calc.py", "-option.py",

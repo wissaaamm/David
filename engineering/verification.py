@@ -17,6 +17,26 @@ LIMITS = {"regression": 30, "targeted": 120, "module": 300, "full": 900, "qualit
 SUITES = ("targeted", "module", "full")
 FAILURES = {"failed", "error"}
 
+# Pytest 9 gives subtests their parent's node ID. JUnit then counts each
+# result but writes only one case. Give each report a stable position within
+# its parent before JUnit sees it, preserving failures and skips as well.
+PYTEST_REPORTER = """
+import pytest, sys
+class SubtestIds:
+    def __init__(self):
+        self.counts = {}
+
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_runtest_logreport(self, report):
+        if type(report).__name__ == "SubtestReport":
+            parent = report.nodeid
+            position = self.counts[parent] = self.counts.get(parent, 0) + 1
+            report.nodeid = f"{parent}[subtest-{position}]"
+"""
+PYTEST_MAIN = PYTEST_REPORTER + """
+sys.exit(pytest.main(sys.argv[1:], plugins=[SubtestIds()]))
+"""
+
 
 @dataclass(frozen=True)
 class Plan:
@@ -263,7 +283,8 @@ def verify(fresh, patch, plan, environment, *, cache=None):
             budget = plan.budgets.get(kind, LIMITS[kind])
             stage = {"name": name, "argv": argv, "budget_seconds": budget}
             stages.append(stage)
-            key = hashlib.sha256(json.dumps([1, environment, argv, quality],
+            # Version 2 reflects the executable /build mount for native dependencies.
+            key = hashlib.sha256(json.dumps([2, environment, argv, quality],
                                             sort_keys=True).encode()).hexdigest()
             remaining = budget
             for side in ("before", "after"):
