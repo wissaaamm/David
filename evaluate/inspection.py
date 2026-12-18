@@ -108,8 +108,15 @@ def validate_json(value, schema):
         raise ValueError("Codex returned an oversized response field")
 
 
+def format_prompt(instructions, context):
+    return f"{instructions}\n\n{UNTRUSTED_NOTICE}\n\n" + json.dumps(context, ensure_ascii=False)
+
+
 class Codex:
-    def __init__(self, executable, root, model=None, *, effort=None):
+    def __init__(self, executable, root, model=None, *, effort=None, review_role=None):
+        if review_role and root is not None:
+            raise ValueError("Custom review roles require an isolated evidence-only session")
+        self.review_role = review_role
         self.executable = executable
         self.root = root
         self.model = model
@@ -123,7 +130,7 @@ class Codex:
 
     def ask(self, instructions, context, schema):
         self.usage = None
-        prompt = f"{instructions}\n\n{UNTRUSTED_NOTICE}\n\n" + json.dumps(context, ensure_ascii=False)
+        prompt = format_prompt(instructions, context)
         with TemporaryDirectory(prefix="evaluate-codex-") as temporary:
             schema_path = Path(temporary) / "schema.json"
             output_path = Path(temporary) / "result.json"
@@ -142,6 +149,11 @@ class Codex:
             if self.root is None:
                 # An independent reviewer has only the supplied evidence, no project directory.
                 command.extend(("--skip-git-repo-check", "--disable", "multi_agent", "--json"))
+                if self.review_role:
+                    # Only trusted controller text belongs here. Repository evidence stays on stdin.
+                    role_path = Path(temporary) / "role.md"
+                    role_path.write_text(self.review_role, encoding="utf-8")
+                    command.extend(("-c", "model_instructions_file=" + json.dumps(str(role_path))))
             result = subprocess.run(
                 [*command, "-"], cwd=temporary if self.root is None else self.root,
                 input=prompt.encode(), capture_output=True, timeout=240,

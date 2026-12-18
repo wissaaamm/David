@@ -290,10 +290,49 @@ function overview(r) {
     </div></div>`;
   page.querySelectorAll('[data-action]').forEach(b=>b.onclick=()=>submitRun('runs/'+r.id+'/'+b.dataset.action,{},b));
 }
+function opportunityPanel(scan) {
+  if (!scan) return panel('discovery','Opportunity shortlist',
+    '<p>Run <code>python -m david opportunities --scan 10</code> to scan queued repositories, then refresh this page.</p>');
+  const selected=scan.leads.filter(r=>r.selection);
+  const reviewed=selected.filter(r=>r.assessment).length;
+  const renderLead=r=>{
+    const score=Object.entries(r.reasons).map(([k,n])=>e(label(k))+' '+e(n)).join(' · ');
+    const repo='https://github.com/'+r.repo.split('/').map(encodeURIComponent).join('/');
+    const path=r.path.split('/').map(encodeURIComponent).join('/');
+    const link=(url,text)=>`<a target="_blank" rel="noopener noreferrer" href="${e(url)}">${e(text)}</a>`;
+    const where=r.path ? link(repo+'/blob/'+r.commit+'/'+path+'#L'+r.line,
+      r.path+':'+r.line+' · '+r.commit.slice(0,9)) : 'Location unknown';
+    const reason=r.hold||r.missing.join(', ')||r.selection||r.deferred||'Below shortlist';
+    const a=r.assessment;
+    const review=a ? `${badge(a.verdict)}${r.cached?' · cached':''}<p>${e(a.rationale)}</p>
+      <p><b>Uncertainty</b> ${e(a.uncertainty)}</p><p><b>Next check</b> ${e(a.next_check)}</p>` : '';
+    return `<details><summary>${e(r.score)} · ${e(r.repo)}${r.number?' #'+e(r.number):''} · ${e(r.title)} ${icon('down')}</summary>
+      <p>${badge(r.status)} ${e(reason)} · ${e(label(r.kind))} · ${e(r.language)}
+      · ${r.automatic?'Automatic runtime available':'Manual runtime plan needed'}</p>
+      <p>${score} · Estimated difficulty ${e(r.difficulty)}</p>
+      ${r.priority_reason&&!r.deferred?'<p><b>Ranking</b> '+e(r.priority_reason)+'</p>':''}
+      <p><b>Source</b> ${where}${r.number?' · '+link(repo+'/issues/'+r.number,'Issue #'+r.number):''}</p>
+      ${r.evidence?'<p><b>Evidence</b> '+e(r.evidence)+'</p>':''}
+      ${r.endorsement?'<p><b>Maintainer comment</b> '+e(r.endorsement)+'</p>':''}
+      ${r.check?'<p><b>Proposed check</b> '+e(r.check)+'</p>':''}
+      ${review||'<p>Unreviewed</p>'}</details>`;
+  };
+  const others=scan.leads.filter(r=>!r.selection);
+  return panel('discovery','Opportunity shortlist · scan #'+e(scan.id),
+    stats([['Selected',selected.length],['Assessed',reviewed],['New calls',scan.calls],['Reported tokens',scan.tokens]])+
+    '<p>Discovery only. Scores are preliminary and do not authorize engineering.</p>'+
+    (scan.tokens_per_investigate!=null?'<p>'+fmt(scan.tokens_per_investigate)+' tokens per new Investigate verdict</p>':'')+
+    (scan.batch_states?.length?'<p>Review batches · '+e(scan.batch_states.join(', '))+'</p>':'')+
+    (scan.uncertain?'<p>Unconfirmed usage. Further reviews are blocked for this scan.</p>':'')+
+    scan.warnings.map(w=>'<p>'+e(w)+'</p>').join('')+
+    (selected.map(renderLead).join('')||'<p>No leads qualified for review.</p>')+
+    (others.length?`<details><summary>Other leads (${others.length}) ${icon('down')}</summary>${others.map(renderLead).join('')}</details>`:''));
+}
 function discovery() {
   const q=state.queue;
   page.innerHTML=`<h1>Discovery</h1><div class="stack">
     <section>${stats([['Repositories',q.repos.length],['Contributors',q.contributors.length],['Inspected issues',q.issues.length],['Ready',q.ready]])}</section>
+    ${opportunityPanel(q.opportunities)}
     ${panel('patches','Issue evaluations',table(['Repository','Issue','Assessment','Reason'],q.issues.map(i=>[
       e(i.repo),'#'+i.number+' '+e(i.title),badge(i.status),e(i.reason)])))}
     <details><summary>Contributor list · ${q.contributors.length} ${icon('down')}</summary>

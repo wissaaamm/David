@@ -22,6 +22,30 @@ from tests.test_pipeline import READY, SHA, USAGE
 
 
 class DashboardTests(unittest.TestCase):
+    def test_reopen_existing_dashboard_without_starting_worker(self):
+        with patch.object(server, "HTTPConnection") as connection, patch.object(
+                server, "application") as application, patch.object(server.webbrowser, "open") as launch:
+            response = connection.return_value.getresponse.return_value.__enter__.return_value
+            response.status = 200
+            response.getheader.return_value = None
+            response.read.return_value = (server.STATIC / "index.html").read_bytes()
+            self.assertEqual(server.serve(self.root), 0)
+            launch.assert_called_once_with(server.ORIGIN)
+            response.getheader.return_value = "1"
+            self.assertEqual(server.serve(self.root, browser=False), 0)
+            launch.assert_called_once()
+            application.assert_not_called()
+
+    def test_probe_rejects_unrelated_or_absent_server(self):
+        with patch.object(server, "HTTPConnection") as connection:
+            response = connection.return_value.getresponse.return_value.__enter__.return_value
+            response.status = 200
+            response.getheader.return_value = None
+            response.read.return_value = b"<title>Other</title>"
+            self.assertFalse(server.dashboard_running())
+            connection.return_value.request.side_effect = ConnectionRefusedError()
+            self.assertFalse(server.dashboard_running())
+
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (self.root / "data").mkdir()

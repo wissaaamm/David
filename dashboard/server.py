@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import asynccontextmanager
+from http.client import HTTPConnection, HTTPException as HTTPProtocolError
 import json
 import os
 from pathlib import Path
@@ -176,7 +177,7 @@ def application(root):
 
     @app.get("/")
     def index():
-        return FileResponse(STATIC / "index.html")
+        return FileResponse(STATIC / "index.html", headers={"X-David-Dashboard": "1"})
 
     @app.get("/static/{filename}")
     def asset(filename: Literal["app.js", "style.css", "mark.svg"]):
@@ -262,7 +263,33 @@ async def updates(root, worker, app):
             await asyncio.sleep(1)
 
 
+def dashboard_running():
+    # Probe loopback directly, without proxies, redirects or reading session data.
+    connection = HTTPConnection(HOST, PORT, timeout=2)
+    try:
+        connection.request("GET", "/")
+        with connection.getresponse() as response:
+            if response.status != 200:
+                return False
+            if response.getheader("X-David-Dashboard") == "1":
+                return True
+            # Recognize dashboards launched before the header was introduced.
+            page = response.read(4096)
+            return (b"<title>David \xc2\xb7 Local workspace</title>" in page
+                    and b'<script defer src="/static/app.js">' in page)
+    except (OSError, HTTPProtocolError):
+        return False
+    finally:
+        connection.close()
+
+
 def serve(root, browser=True):
+    if dashboard_running():
+        print(f"David is already running at {ORIGIN}")
+        if browser:
+            webbrowser.open(ORIGIN)
+        return 0
+
     app = application(root)
 
     class Server(uvicorn.Server):

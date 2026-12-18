@@ -321,6 +321,8 @@ def status(db):
 def main(argv=None, *, root=runner.ROOT):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
+    from discovery import opportunities
+    opportunities.configure(commands)
     commands.add_parser("status", help="Show local job results without contacting providers")
     run = commands.add_parser("run", help="Select, engineer, verify and review public issues")
     goal = run.add_mutually_exclusive_group()
@@ -351,6 +353,12 @@ def main(argv=None, *, root=runner.ROOT):
     ui = commands.add_parser("ui", help="Open the local dashboard")
     ui.add_argument("--no-browser", action="store_true")
     args = parser.parse_args(argv)
+    if args.action == "opportunities":
+        try:
+            return opportunities.run(root, args)
+        except (OSError, ValueError, sqlite3.Error, RuntimeError, subprocess.SubprocessError) as error:
+            print(f"Discovery stopped: {error}", file=sys.stderr)
+            return 1
     if args.action == "ui":
         from dashboard.server import serve
         return serve(root, not args.no_browser)

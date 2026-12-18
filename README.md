@@ -168,6 +168,49 @@ If the preview shows a suitable job and its runtime is ready, the next command u
 
 Inspect `changes.patch`, `verification.json` and `review.json` in the reported directory under `workspace/engineering/`. Keep local run directories private. Use public project data only. Selected source excerpts, issue text and tool output can reach the configured providers.
 
+## Opportunity discovery
+
+Use the standalone scanner to compare work across C/C++, Go, Java, JavaScript/TypeScript, PHP, Python and Rust. It reads the existing `repos.md` queue, including processed projects. Each scan gives priority to repositories least recently scanned. It never changes queue flags, engineering jobs or evaluation reports.
+
+```powershell
+# Offline. Print the last scan or a previous snapshot.
+python -m david opportunities
+python -m david opportunities --show 1 --json
+
+# Live GitHub reads and temporary public source clones. No model calls.
+python -m david opportunities --scan 10
+
+# Optional review. Replace MODEL_ID with a supported small Codex model.
+python -m david opportunities --scan 50 --model MODEL_ID --max-tokens 20000 --progress
+python -m david opportunities --resume 2
+```
+
+Use the ID printed for your scan when resuming. Resume continues only the review of saved leads using the original model and remaining budget. Open **Discovery** in the dashboard and refresh after a scan. The shortlist shows the evidence, proposed check, score breakdown, estimated difficulty and review verdict. A lead never becomes an engineering assignment automatically.
+
+### How leads qualify
+
+David screens the 30 most recently updated open issues, inspects up to six matching discussions, and checks linked fixes and 30 recently updated open or merged PRs. It defers uncertain licenses and projects whose contribution guide mentions model assistance. Review the current upstream policy and competing work before acting. These checks can miss older PRs or restrictions elsewhere.
+
+David skips repositories whose reported GitHub disk usage exceeds 100 MiB before fetching source. It samples up to 12 implementation files and their first 480 lines at a pinned commit. Issue references, recently changed paths, matching test filenames and directory diversity influence sampling. It looks for TODOs, repeated conditions and possible performance costs such as rebuilding strings inside loops. Pattern matches and test filenames are clues. No benchmark or test runs during discovery.
+
+Issue matching looks for declarations, uses path and identifier hints, and leaves tied matches unresolved. Common names such as `Start` require a direct reference and matching component or path. David holds reports that mention existing PRs. For identical titles or closely matching reports with corroborating body text, it keeps the best supported candidate and flags the others for duplicate review.
+
+David checks unassigned bug reports with failure examples first when choosing the six discussions. Before model review, a lead needs a concrete request or observable cost, a source location and a proposed check. Incomplete and held leads remain visible in the scan history.
+
+David pools the full scan and prioritizes named implementation matches with failure or reproduction evidence, followed by reproducible-looking failures and independent correctness findings, then other bug reports. These signals do not prove a bug. Other supported leads follow. Generic calls near loops remain visible but are deferred from review. Performance leads need measurements or a specific source pattern such as repeated regex compilation or slicing before unpacking.
+
+Within each priority tier, scores estimate evidence (25), impact (25), scope (20), demand (20) and testability (10). Equal scores rotate across repositories. Each group of ten reserves two places for independent findings within the best remaining tier. Runtime support does not affect ranking. The dashboard and JSON show ranking reasons.
+
+### Review budget
+
+Shortlist review runs in an isolated read-only Codex session with a short, fixed classification role. Only the role is written to the temporary model instructions file. Evidence stays in the untrusted input. Other evaluation and engineering roles are unchanged. A role change invalidates cached assessments.
+
+The JSON field `batch_usage` lists each batch's David prompt size in UTF-8 bytes (excluding the output schema and CLI context) and available provider token counts. Earlier batches without details show `null`. The budget counts input plus output once, including any cached input and reasoning already in those totals.
+
+Each scan shortlists up to 20 leads and allows at most two calls of ten leads each. The review sends selected public excerpts to the configured model. Each prompt is limited to 16,000 UTF-8 bytes. David defers a lead that does not fit and tries smaller ones, without trimming evidence. Unreviewed leads stay visible. Use `--progress` for counts on stderr and `--json` for detailed results including leads and repositories per batch. Reported tokens are checked between calls, so the last call can exceed the threshold. Missing usage or an interrupted call blocks further calls for that scan. An assessment can be reused when the model, prompt, verdict schema and evidence match. The latest results and earlier snapshots live in the ignored `workspace/opportunities/state.sqlite3`.
+
+Tokens per new `INVESTIGATE` verdict measure model recommendations, not confirmed fixes. To compare ranking quality, replay the same pre-change sources and count independently useful leads in the top ten. Keep closed duplicates and rejected proposals in the sample. Check that repeat scans reuse unchanged reviews.
+
 ## Model selection
 
 | Role | Selection | Example |

@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 
 import david
+from discovery import shortlist
 from evaluate.inspection import Codex
 from orchestration.runs import Options, approved, flags, seed_names, usage
 from orchestration.state import state
@@ -47,7 +48,8 @@ def discovery(root, db, retry_blocked=False, runtime="auto"):
                                    if manual else report.get("reason", ""),
                                    status="NEEDS_MANUAL_PLAN" if manual else report.get("status"),
                                    ready=(repo.lower(), number) in ready))
-    return dict(repos=[dict(name=name, checked=checked, processed=done,
+    return dict(opportunities=shortlist.preview(root),
+                repos=[dict(name=name, checked=checked, processed=done,
                             reason=outcomes.get(name.lower(), "")) for name, (checked, done) in queue.items()],
                 issues=issues, contributors=sorted(seed_names(root)), ready=len(ready))
 
