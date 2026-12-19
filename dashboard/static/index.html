@@ -9,13 +9,19 @@
 <script defer src="/static/app.js"></script>
 </head>
 <body>
-<aside>
-  <a class="brand" href="#overview"><img src="/static/mark.svg" alt="">David</a>
-  <nav aria-label="Workspace"></nav>
-  <footer><span class="dot"></span><span id="connection" role="status">Connecting</span></footer>
-</aside>
+<header>
+  <div class="bar">
+    <a class="brand" href="#dashboard"><img src="/static/mark.svg" alt="">David</a>
+    <nav aria-label="Workspace">
+      <a href="#dashboard">Dashboard</a>
+      <a href="#repositories">Repositories</a>
+      <a href="#history">Pull requests</a>
+    </nav>
+    <div class="server"><span class="dot"></span><span id="connection" role="status">Connecting</span></div>
+    <button id="settings" aria-label="Run settings" title="Run settings" disabled></button>
+  </div>
+</header>
 <main>
-  <header><div id="crumb"></div><button id="new" class="primary" hidden>＋ New run</button></header>
   <div id="notice" role="alert" hidden></div>
   <div id="page"></div>
 </main>

@@ -226,7 +226,7 @@ def card(row, index):
     return result
 
 
-def review(db, scan, client):
+def review(db, scan, client, *, max_calls=MAX_CALLS, max_tokens=None):
     """Reserve each call durably before dispatch. Never replay a call with unknown usage."""
     info = snapshot(db, scan)
     if not info["model"] or info["model"] != client.model:
@@ -239,7 +239,8 @@ def review(db, scan, client):
                              WHERE fingerprint=?""", (scan, r["key"], fingerprint(r, client.model)))
     info = snapshot(db, scan)
     waiting = [r for r in info["leads"] if r.get("selection") and "assessment" not in r]
-    while waiting and info["calls"] < MAX_CALLS and not info["uncertain"] and info["tokens"] < info["token_limit"]:
+    limit = min(info["token_limit"], max_tokens or info["token_limit"])
+    while waiting and info["calls"] < min(MAX_CALLS, max_calls) and not info["uncertain"] and info["tokens"] < limit:
         batch, cards, deferred = [], [], []
         for record in waiting:
             if len(batch) == MAX_LEADS:

@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 import re
 import subprocess
 import time
@@ -235,21 +236,34 @@ def run_check(session, argv, timeout, record, *, quality=False):
                            10, subprocess.DEVNULL, limit=16 * MAX_OUTPUT)
     if xml.returncode or xml.truncated:
         raise RuntimeError("Missing or oversized JUnit report")
+    return record_tests(record, xml.output, result.output)
+
+
+def record_tests(record, xml, output):
     try:
-        cases, messages = junit(xml.output)
+        cases, messages = junit(xml)
     except IncompleteSuite as error:
-        summary = re.sub(rb"\x1b\[[0-9;]*m", b"", result.output[-2000:])
-        if (not result.returncode and error.missing > 0 and
+        summary = re.sub(rb"\x1b\[[0-9;]*m", b"", output[-2000:])
+        if (not record["returncode"] and error.missing > 0 and
                 re.search(rb"\b%d subtests? passed\b" % error.missing, summary)):
             raise SubtestMismatch(f"JUnit omitted {error.missing} passed subtests") from error
         raise
     record["tests"] = cases
-    if result.returncode != int(any(status in FAILURES for status in cases.values())):
+    if record["returncode"] != int(any(status in FAILURES for status in cases.values())):
         raise RuntimeError("Command exit status inconsistent with JUnit results")
     return messages
 
 
 def verify(fresh, patch, plan, environment, *, cache=None):
+    def execute(changes, argv, remaining, record, quality):
+        with fresh(seconds=300 + math.ceil(remaining)) as session:
+            apply_patch(session, changes)
+            return run_check(session, argv, remaining, record, quality=quality)
+
+    return verify_stages(execute, patch, plan, environment, cache=cache)
+
+
+def verify_stages(execute, patch, plan, environment, *, cache=None):
     """Run one pair at a time. Only original, unpatched suite results are reusable."""
     report = {"status": "BLOCKED", "verified": False, "environment": environment,
               "patch_sha256": hashlib.sha256(patch).hexdigest(), "stages": []}
@@ -305,16 +319,12 @@ def verify(fresh, patch, plan, environment, *, cache=None):
                     # Isolate existing focused suites from the new test. Then
                     # check the integrated patch under normal suite discovery.
                     changes = patch if quality or name == "full" else source
-                with fresh(seconds=300 + budget) as session:
-                    apply_patch(session, changes)
-                    messages = run_check(session, argv, remaining, record, quality=quality)
+                messages = execute(changes, argv, remaining, record, quality)
                 remaining -= record["seconds"]
                 if baseline and cache is not None:
                     cache[key] = record
                 if name == "regression" and side == "before":
-                    failed = [k for k, state in record["tests"].items() if state == "failed"]
-                    if (not failed or any(s in ("error", "skipped") for s in record["tests"].values())
-                            or not all(plan.expected_failure in messages[k] for k in failed)):
+                    if not reproduced(record, messages, plan.expected_failure):
                         return finish("NO_REPRODUCTION", "Expected assertion failure was not reproduced")
                     stage["matched_failure"] = plan.expected_failure
             before, after = stage["before"], stage["after"]
@@ -348,3 +358,9 @@ def verify(fresh, patch, plan, environment, *, cache=None):
         return finish("REJECTED", str(error))
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, ET.ParseError) as error:
         return finish("PARTIAL" if regression_passed else "BLOCKED", str(error)[:500])
+
+
+def reproduced(record, messages, expected):
+    failed = [k for k, state in record["tests"].items() if state == "failed"]
+    return (bool(failed) and set(record["tests"].values()) <= {"passed", "failed"}
+            and all(expected in messages.get(k, "") for k in failed))

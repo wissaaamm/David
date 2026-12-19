@@ -128,6 +128,9 @@ async def engineer(root, args, repo, report, journal):
     current = plan.candidate(repo, number, sha, state=root / "workspace/evaluation/state.sqlite3")
     if current != report:
         raise ValueError("Evaluation changed during selection")
+    if getattr(args, "universal", False):
+        from orchestration.benchmark import engineer_issue
+        return engineer_issue(root, args, repo, report, journal)
     task = argparse.Namespace(**vars(args), repo=repo, issue=number, commit=sha,
                               task=plan.issue_task(repo, number, report), evaluation=report,
                               auto_plan=True, expected_failure=None, review=True,
@@ -212,13 +215,15 @@ async def process(root, args, journal, *, items=None, github=None):
     return int(failed)
 
 
-async def run_target(root, db, config, *, resume=None, control=lambda: "", started=None):
+async def run_target(root, db, config, *, resume=None, control=lambda: "", started=None, universal=False):
     from orchestration.runs import Target, Stopped, approved, expand, flags
 
     log = Target(db, config, resume, control)
     if started:
         started(log.run_id)
-    args = argparse.Namespace(**config.model_dump(), evaluate=None, dry_run=False, limit=1)
+    args = argparse.Namespace(**config.model_dump(), evaluate=None, dry_run=False, limit=1, universal=universal)
+    if universal:
+        args.runtime = 'python'
     try:
         client = github_client(require_auth=True)
         client.checkpoint = log.boundary
@@ -230,7 +235,7 @@ async def run_target(root, db, config, *, resume=None, control=lambda: "", start
                 WHERE r.run=? AND r.status NOT IN ('RUNNING','PAUSED')
             """, (log.run_id,))}
             items = queue(root / "workspace/evaluation/state.sqlite3", db, config.retry_blocked,
-                          runtime=config.runtime, retry_preflight=True)
+                          runtime=args.runtime, retry_preflight=True)
             item = next((i for i in items if (i[0].lower(), i[1]["issue_number"]) not in visited), None)
             if item:
                 await process(root, args, log, items=[item], github=github)
@@ -261,7 +266,7 @@ async def run_target(root, db, config, *, resume=None, control=lambda: "", start
                 metadata = github.metadata(repo)
             except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
                 metadata = None  # Let evaluation record the failure and its retry state.
-            if metadata is not None and not supports_automatic_runtime(metadata, config.runtime):
+            if metadata is not None and not supports_automatic_runtime(metadata, args.runtime):
                 log.event("screening_skipped", f"{repo}: primary or reported language requires a manual verification plan")
                 db.execute("INSERT OR REPLACE INTO screenings(run,repo,done) VALUES (?,?,-1)",
                            (log.run_id, repo))

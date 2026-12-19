@@ -1,4 +1,4 @@
-"""Collect and preview ranked leads without changing the engineering queue."""
+"""Collect ranked leads and optionally investigate and verify local patches."""
 
 from contextlib import closing
 import json
@@ -182,9 +182,14 @@ def configure(commands):
     cmd.add_argument("--json", action="store_true", help="Print the full scan as JSON")
     cmd.add_argument("--progress", action="store_true", help="Report live repository counts on stderr")
     cmd.add_argument("--same-as", type=positive_int, metavar="ID", help="Scan the same queue members with fresh evidence")
+    cmd.add_argument("--engineer", action="store_true", help="Investigate reviewed leads and verify local patches")
+    cmd.add_argument("--max-calls", type=positive_int, default=12, help="Combined session limit with --engineer")
+    cmd.add_argument("--max-attempts", type=positive_int, default=3, help="Maximum implementation calls")
 
 
 def run(root, args):
+    if getattr(args, "engineer", False) and not (args.resume or args.scan and args.model):
+        raise ValueError("--engineer requires --scan N --model MODEL or --resume ID")
     if args.same_as and not args.scan:
         raise ValueError("--same-as requires --scan with the original visit count")
     if args.model and (not args.scan or not re.fullmatch(r"[\w][\w.-]{0,99}", args.model)):
@@ -200,20 +205,33 @@ def run(root, args):
             else:
                 scan = args.resume
             model = shortlist.snapshot(db, scan)["model"]
-            if model:
+            checkpoint = root / "workspace" / "benchmarks" / f"scan-{scan}" / "state.sqlite3"
+            if model and not (getattr(args, "engineer", False) and checkpoint.exists()):
                 executable = shutil.which("codex")
                 if executable:
                     client = Codex(executable, None, model, effort="low", review_role=shortlist.ROLE)
-                    shortlist.review(db, scan, client)
+                    limits = (dict(max_calls=args.max_calls, max_tokens=args.max_tokens)
+                              if getattr(args, "engineer", False) else {})
+                    shortlist.review(db, scan, client, **limits)
                 else:
                     print(f"Codex unavailable. Resume scan {scan} later.", file=sys.stderr)
     info = shortlist.preview(root, scan)
+    if getattr(args, "engineer", False):
+        from orchestration.benchmark import benchmark
+        args.retry_blocked = False
+        info["engineering"] = benchmark(root, info, args)
     if args.json:
         print(json.dumps(info))
     elif not info:
         print("No saved opportunities. Use --scan N to collect a first batch.")
     else:
         print(f"Scan {info['id']} | {info['calls']} model calls | {info['tokens']} reported tokens")
+        if "engineering" in info:
+            result = info["engineering"]
+            rate = result["tokens_per_verified_patch"]
+            print(f"{result['verified']} verified, {result['approved']} approved | "
+                  f"{result['tokens']} combined reported tokens | "
+                  f"{rate if rate is not None else 'n/a'} tokens per verified patch")
         if info["tokens_per_investigate"] is not None:
             print(f"{info['tokens_per_investigate']} tokens per new INVESTIGATE verdict")
         if info["batch_states"]:

@@ -63,7 +63,12 @@ def history(db):
         events = [dict(e) for e in db.execute(
             "SELECT * FROM events WHERE run=? ORDER BY id DESC LIMIT 60", (rid,))]
         screened = db.execute("SELECT count(*) FROM screenings WHERE run=? AND done>=0", (rid,)).fetchone()[0]
-        runs.append(dict(id=rid, status=row["status"], reason=row["reason"], started=row["started"],
+        screened_repos = [r[0] for r in db.execute(
+            "SELECT lower(repo) FROM screenings WHERE run=? AND done=1", (rid,))]
+        deferred = [r[0] for r in db.execute(
+            "SELECT repo FROM screenings WHERE run=? AND done=-1 ORDER BY repo COLLATE NOCASE", (rid,))]
+        runs.append(dict(id=rid, screened_repos=screened_repos, deferred_repos=deferred,
+                         status=row["status"], reason=row["reason"], started=row["started"],
                          ended=row["ended"], config=json.loads(row["config"]), events=events,
                          screened=screened, approved=approved(db, rid), **usage(db, rid)))
     jobs = [dict(row) for row in db.execute("""
@@ -74,7 +79,24 @@ def history(db):
                     AND c.run_id IS r.run) attempts
         FROM jobs j LEFT JOIN run_jobs r ON j.id=r.job ORDER BY r.run DESC,j.updated DESC,j.id DESC
     """)]
+    for job in jobs:
+        if job["status"] == "FAILED" and job["detail"].startswith("Verification stopped (rejected):"):
+            job["status"] = "REJECTED"
     return runs, jobs
+
+
+def has_patch(root, directory):
+    if not re.fullmatch(r"run-[a-zA-Z0-9_-]+", directory or ""):
+        return False
+    folder = root.resolve() / "workspace/engineering" / directory
+    for path in (folder, *(folder / f"attempt-{n}" for n in range(1, 4))):
+        file = path / "changes.patch"
+        try:
+            if file.is_file() and file.resolve() == file and 0 < file.stat().st_size <= 8 * 1024 * 1024:
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def snapshot(root):
@@ -82,7 +104,9 @@ def snapshot(root):
         if db:
             db.execute("BEGIN")
         runs, jobs = history(db)
-        queue = discovery(root, db)
+        queue = discovery(root, db, runtime="python" if os.name == "nt" else "auto")
+    for job in jobs:
+        job["has_patch"] = has_patch(root, job["directory"])
     saved = database(root).with_name("defaults.json")
     if saved.is_file():
         defaults = Options.model_validate_json(saved.read_text("utf-8")).model_dump()

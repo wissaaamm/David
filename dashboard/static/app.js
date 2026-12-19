@@ -9,6 +9,10 @@ const fmt = value => Number(value).toLocaleString('en-US');
 const stamp = value => new Date(value * 1000).toLocaleString();
 const label = value => value.replaceAll('_', ' ').toLowerCase().replace(/^./, s => s.toUpperCase());
 const paths = {
+  search:'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0zm-2 5 6 6',
+  repo:'M4 19V5a2 2 0 0 1 2-2h13v14H6a2 2 0 0 0 0 4h13v-4M9 7h5',
+  person:'M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0zM4 21a8 7 0 0 1 16 0',
+  launch:'M7 17 17 7M7 7h10v10',
   overview:'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z',
   discovery:'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0Z M16 8l-2.5 5.5L8 16l2.5-5.5Z',
   runs:'M3 12a9 9 0 1 0 3-6.7L3 8m0-5v5h5m4-1v5l3 2',
@@ -22,8 +26,10 @@ const paths = {
   refresh:'M20 10a8 8 0 1 0-1 7M20 4v6h-6', down:'M6 9l6 6 6-6',
 };
 const icon = name => `<svg aria-hidden="true" viewBox="0 0 24 24"><path d="${paths[name]}"/></svg>`;
-const views = ['overview','discovery','runs','patches','settings'];
-let state, view, editing, requestId = 0, catalogId = 0;
+let retryOnce=false, state, view, requestId = 0, catalogId = 0;
+let historyData={pulls:[]}, syncing=false, starting=false;
+let tab='jobs', source='repositories', statusFilter='ALL', search='', offset=0;
+const pageSize=25;
 const limits = {max_attempts:['Engineering attempts',3], max_calls:['Model sessions',12],
   max_tokens:['Reported tokens',200000], max_repos:['Repositories to evaluate',10]};
 const rules = {rounds:'Discovery rounds',scan_size:'Repositories per scan',checks:'Contributor checks per round',
@@ -56,6 +62,7 @@ async function api(url, body) {
   return response.json();
 }
 function modal(title, html) {
+  requestId++;
   $('#modalTitle').textContent = title;
   $('#modal').innerHTML = '<div id="dialogError" role="alert" hidden></div>'+html;
   $('dialog').showModal();
@@ -76,51 +83,42 @@ function codex(key,title,model) {
 function numeric(key,title,value) {
   return `<label class="numeric">${title}<input type="number" min="${key==='max_repos'?0:1}" max="2147483647" required name="${key}" value="${value}"></label>`;
 }
-function queueSummary() {
-  const q=state.queue;
-  return panel('discovery','Local queue',
-    row('Ready issues',q.ready)+row('Awaiting evaluation',q.repos.filter(r=>!r.processed).length)+
-    row('Seed contributors',q.contributors.length)+'<a class="link" href="#discovery">View discovery '+icon('arrow')+'</a>');
-}
-function form(settings=false) {
-  const c = state.defaults;
-  const title = settings?'Settings':'New run';
-  page.innerHTML = `<h1>${title}</h1><form id="setup" class="columns">
-    <div class="stack">
-      <section class="goal"><div><h2>Patch target</h2><p>Verified fixes approved by the AI reviewer</p></div>
+function settings() {
+  const c=state.defaults;
+  modal('Run settings',`<form id="setup"><div class="stack">
+      <section class="goal"><div><h2>Patch target</h2><p>Local patches approved after review</p></div>
       <div class="stepper"><button type="button" data-step="-1" aria-label="Decrease target">−</button>
       <input name="target_patches" aria-label="Patch target" type="number" min="1" max="10000" value="${c.target_patches}" required>
       <button type="button" data-step="1" aria-label="Increase target">+</button></div></section>
       ${panel('models','Models',`
         <div class="model"><span>Evaluation</span>${codex('evaluation_model','Evaluation model',c.evaluation_model)}<small>Codex</small></div>
-        <div class="model"><span>Engineering</span>${select('provider','Engineering provider',[['agy','Antigravity'],['copilot','GitHub Copilot']],c.provider)}
+        ${state.universal?'<p>Engineering uses the evaluation model and the offline Python runner.</p>':`<div class="model"><span>Engineering</span>${select('provider','Engineering provider',[['agy','Antigravity'],['copilot','GitHub Copilot']],c.provider)}
         <button type="button" id="reload">${icon('refresh')} Refresh</button></div>
         <div class="model"><span>Model</span><div id="engine"></div><div id="effort"></div></div>
-        <small id="catalogStatus" role="status"></small>
+        <small id="catalogStatus" role="status"></small>`}
         <div class="model"><span>Review</span>${codex('review_model','Review model',c.review_model)}
         ${select('review_effort','Review reasoning',efforts,c.review_effort)}</div>`)}
       ${panel('automation','Automation',toggle('discover_repos','Discover new repositories',c.discover_repos)+
         toggle('discover_contributors','Expand the contributor list',c.discover_contributors)+
-        toggle('repair','Repair failed patches',c.repairs>0))}
-      <details id="advanced" ${settings?'open':''}><summary>${icon('settings')}Advanced settings ${icon('down')}</summary>
+        (state.universal?'':toggle('repair','Repair failed patches',c.repairs>0)))}
+      <details id="advanced" ><summary>${icon('settings')}Advanced settings ${icon('down')}</summary>
         <div class="fields">${Object.entries(limits).map(([k,[t]])=>numeric(k,t,c[k])).join('')}
         ${Object.entries(rules).map(([k,t])=>numeric(k,t,c[k])).join('')}
-        <label>Repairs per issue${select('repairs','Repairs per issue',[['1','1'],['2','2']],String(c.repairs||2))}</label>
+        ${state.universal?'':`<label>Repairs per issue${select('repairs','Repairs per issue',[['1','1'],['2','2']],String(c.repairs||2))}</label>
         <label>Runtime${select('runtime','Runtime',['auto','python','php'],c.runtime)}</label>
-        <label>Dependencies${select('deps','Dependencies',['auto','none','pip','composer','laravel-database'],c.deps)}</label></div>
-        ${toggle('postgres','Use PostgreSQL 17',c.postgres)+toggle('no_cache','Bypass test baselines',c.no_cache)+
-          toggle('retry_blocked','Retry blocked jobs, including uncertain calls',false)}
+        <label>Dependencies${select('deps','Dependencies',['auto','none','pip','composer','laravel-database'],c.deps)}</label>`}</div>
+        ${(state.universal?'':toggle('postgres','Use PostgreSQL 17',c.postgres)+toggle('no_cache','Bypass test baselines',c.no_cache))+
+          toggle('retry_blocked','Retry blocked jobs once, including uncertain calls',retryOnce)}
       </details>
     </div>
-    <div class="stack side">
+    <div class="stack">
       ${panel('budget','Run budget',`<div id="budget"></div><button type="button" class="link" id="editBudget">Edit limits ${icon('arrow')}</button>
-      <div class="actions"><button type="button" id="preview">${icon('preview')}${settings?'Check environment':'Preview run'}</button>
-      <button class="primary" type="submit">${icon(settings?'check':'play')}${settings?'Save defaults':'Start run'}</button></div>
-      <small>Runs use your provider quotas. Approved patches stay local.</small>`)}
-      ${queueSummary()}
-    </div></form>`;
+      <div class="actions"><button type="button" id="preview">${icon('preview')}Check environment</button>
+      <button class="primary" type="submit">${icon('check')}Save settings</button></div>
+      <div id="checks" role="status"></div>`)}
+    </div></form>`);
   const f = $('#setup'), fields = f.elements;
-  editing = true;
+
   f.oninput = ev => {
     if (ev.target.name === 'target_patches') {
       for (const [key,[,scale]] of Object.entries(limits)) fields[key].value = Number(ev.target.value)*scale;
@@ -140,34 +138,37 @@ function form(settings=false) {
     fields.target_patches.stepUp(Number(b.dataset.step));
     fields.target_patches.dispatchEvent(new Event('input',{bubbles:true}));
   });
-  fields.repairs.disabled=!c.repairs;
+  if(fields.repairs) fields.repairs.disabled=!c.repairs;
   $('#editBudget').onclick=()=>{ $('#advanced').open=true; fields.max_attempts.focus(); };
-  $('#reload').onclick=()=>loadCatalog(fields.provider.value,fields.model?.value,fields.effort?.value);
-  $('#preview').onclick=()=>{ if (f.reportValidity()) showPreview(config(),settings); };
+  if(!state.universal) $('#reload').onclick=()=>loadCatalog(fields.provider.value,fields.model?.value,fields.effort?.value);
+  $('#preview').onclick=()=>{ if (f.reportValidity()) showPreview(config()); };
   f.addEventListener('invalid',()=>{$('#advanced').open=true;},true);
   f.onsubmit=async ev=>{
     ev.preventDefault();
     const options=config();
-    if (!settings) return showPreview(options,false);
+
     try {
       await api('settings',options);
-      state.defaults=options;
-      alertUser('Saved local defaults.');
+      retryOnce=options.retry_blocked;
+      state.defaults={...options,retry_blocked:false};
+      $('dialog').close();
+      render();
     } catch(err) {alertUser(err.message);}
   };
   budget();
-  loadCatalog(c.provider,c.model,c.effort);
+  if(!state.universal) loadCatalog(c.provider,c.model,c.effort);
 }
 function budget() {
   const f=$('#setup').elements;
   $('#budget').innerHTML=Object.entries(limits).map(([key,[title]])=>row(title,fmt(f[key].value))).join('');
 }
 function config() {
-  const f=$('#setup').elements, c={};
+  const f=$('#setup').elements, c={...state.defaults};
   for (const k of ['target_patches',...Object.keys(limits),...Object.keys(rules)]) c[k]=Number(f[k].value);
-  for (const k of ['provider','model','review_effort','runtime','deps']) c[k]=f[k].value;
+  for (const k of ['provider','model','review_effort','runtime','deps']) if(f[k]) c[k]=f[k].value;
   for (const k of ['evaluation_model','review_model']) c[k]=(f[k].value==='custom'?f[k+'_custom'].value.trim():f[k].value)||null;
-  for (const k of ['discover_repos','discover_contributors','postgres','no_cache','retry_blocked']) c[k]=f[k].checked;
+  for (const k of ['discover_repos','discover_contributors','postgres','no_cache','retry_blocked']) if(f[k]) c[k]=f[k].checked;
+  if(state.universal) return c;
   c.effort=f.effort?.value||null;
   c.repairs=f.repair.checked?Number(f.repairs.value):0;
   return c;
@@ -204,91 +205,32 @@ async function loadCatalog(provider,model,effort) {
     if (id===catalogId) status.textContent=err.message;
   }
 }
-async function showPreview(options,settings) {
-  modal(settings?'Environment':'Run preview','<p>Checking provider logins, models and Docker images…</p>');
-  const body=$('#modal');
+async function showPreview(options) {
+  const body=$('#checks');
+  body.textContent='Checking environment…';
   const id=++requestId;
   try {
     const report=await api('preview',options);
     if (id!==requestId||!$('dialog').open) return;
     const ok=Object.values(report.checks).every(Boolean);
-    body.insertAdjacentHTML('beforeend',`
-      ${settings?'':row('Approved patch target',options.target_patches)+$('#budget').innerHTML}
-      ${row('Ready issues',report.ready)+row('Repositories awaiting evaluation',report.pending)}
-      <h3>Environment</h3>
-      ${Object.entries(report.checks).map(([name,pass])=>row(e(name),badge(pass?'READY':'CHECK'))).join('')}
-      <p>Installed images · ${Object.keys(report.images).filter(k=>report.images[k]).map(e).join(', ')||'None'}</p>
-      ${ok?'':'<p>Resolve the highlighted checks and preview again. Check CLI sign-ins and install the required runtime images.</p>'}
-      ${settings?'':`<p>This run can use model quota, update the local queue and regenerate the candidate report.</p>
-      <button class="primary" id="confirm" ${ok?'':'disabled'}>${icon('play')}Start run</button>`}`);
-    body.querySelector('p').remove();
-    if ($('#confirm')) $('#confirm').onclick=()=>submitRun('runs',options,$('#confirm'));
-  } catch(err){body.querySelector('p').textContent=err.message;}
+    body.innerHTML='<h3>Environment</h3>'+
+      Object.entries(report.checks).map(([name,pass])=>row(e(name),badge(pass?'READY':'CHECK'))).join('')+
+      (ok?'':'<p>Resolve the highlighted checks before running.</p>');
+  } catch(err){body.textContent=err.message;}
 }
 
-async function submitRun(url,body,button) {
-  button.disabled=true;
-  try {
-    const result=await api(url,body);
-    $('dialog').close();
-    await refresh();
-    if (result.id) go(result.id===state.runs[0]?.id?'overview':'runs/'+result.id);
-  } catch(err) {alertUser(err.message);}
-  finally {button.disabled=false;}
-}
-function go(hash) {
-  if (location.hash === '#'+hash) render();
-  else location.hash=hash;
-}
-function jobs(list) {
-  return table(['Repository','Issue','Status','Attempts','Evidence'],list.map(j=>[
-    e(j.repo), '#'+j.issue, badge(j.status)+(j.detail && j.status!=='APPROVED'?`<small>${e(j.detail)}</small>`:''),
-    j.attempts, j.directory?`<button data-job="${j.id}" data-run="${j.run||0}">Inspect</button>`:'—'
-  ]),'No issues attempted yet.');
-}
 function duration(seconds) {
   const time=Math.max(0,Math.floor(seconds));
   return [Math.floor(time/3600),Math.floor(time/60)%60,time%60].map(v=>String(v).padStart(2,'0')).join(':');
 }
-const meter=(a,b)=>`<progress value="${a}" max="${b||1}"></progress>`;
+
 function controls(r) {
   if (r.status==='RUNNING' && r.id===state.active) return `
     <button data-action="pause" ${state.request?'disabled':''}>${state.request==='pause'?'Pausing…':'Pause'}</button>
     <button data-action="stop" ${state.request==='stop'?'disabled':''}>${state.request==='stop'?'Stopping…':'Stop'}</button>`;
-  if (['PAUSED','INTERRUPTED'].includes(r.status)&&!state.active)
+  if (['PAUSED','INTERRUPTED'].includes(r.status)&&!busy())
     return r.pending||r.missing_usage ? '<small>Unconfirmed call · inspect before retrying</small>' : '<button class="primary" data-action="resume">Resume</button>';
   return '';
-}
-function overview(r) {
-  const q=state.queue, c=r.config, list=state.jobs.filter(j=>j.run===r.id);
-  const current=list.find(j=>j.status==='RUNNING');
-  const latest=r.events[0]||{};
-  const elapsed=(r.ended||Date.now()/1000)-r.started;
-  const stages=['discovery','screening','engineering','testing','review'];
-  const stage=({evaluation:'screening',eligibility:'screening',preflight:'engineering'})[latest.stage]||latest.stage;
-  page.innerHTML=`<div class="headline"><h1>Run #${r.id}</h1>${badge(r.status)}<div class="controls">${controls(r)}</div></div>
-    <div class="columns">
-    <div class="stack">
-      <section><div class="pair"><h2>Approved patches</h2><strong>${r.approved} / ${c.target_patches}</strong></div>
-        ${meter(r.approved,c.target_patches)}
-        ${stats([['Repositories',q.repos.length],['Contributors',q.contributors.length],['Issues tried',list.length],['Approved',r.approved]])}
-      </section>
-      ${panel('automation',r.status==='RUNNING'?'Current activity':'Outcome',`
-        <div class="pair"><b>${current?e(current.repo)+' #'+current.issue+' · ':''}${e(r.reason||label(latest.stage||'starting'))}</b>
-        <time data-start="${r.ended?0:r.started}">${duration(elapsed)}</time></div>
-        <div class="stages">${stages.map(s=>`<span class="${stage===s?'now':''}">${label(s)}</span>`).join('')}</div>
-        <small>${e(latest.message)}</small>`)}
-      ${panel('patches','Jobs',jobs(list))}
-      <details><summary>Run configuration ${icon('down')}</summary><pre>${e(JSON.stringify(c,null,2))}</pre></details>
-    </div>
-    <div class="stack">
-      ${panel('budget','Resource usage', [['calls','max_calls'],['attempts','max_attempts'],['tokens','max_tokens'],['screened','max_repos']].map(([k,max])=>
-        row(limits[max][0],fmt(r[k])+' / '+fmt(c[max]))+meter(r[k],c[max])).join('')+
-        '<small>'+(r.missing_usage||r.pending?'Some model usage is pending or unavailable.':'Reported usage for this run. Provider quotas vary.')+'</small>')}
-      ${panel('runs','Activity log',`<div class="events">${r.events.map(item=>`<p><time>${new Date(item.created*1000).toLocaleTimeString()}</time>
-        <b>${e(label(item.stage))}</b> ${e(item.message)}</p>`).join('')}</div>`)}
-    </div></div>`;
-  page.querySelectorAll('[data-action]').forEach(b=>b.onclick=()=>submitRun('runs/'+r.id+'/'+b.dataset.action,{},b));
 }
 function opportunityPanel(scan) {
   if (!scan) return panel('discovery','Opportunity shortlist',
@@ -328,38 +270,17 @@ function opportunityPanel(scan) {
     (scan.tokens_per_investigate!=null?'<p>'+fmt(scan.tokens_per_investigate)+' tokens per new Investigate verdict</p>':'')+
     (scan.batch_states?.length?'<p>Review batches · '+e(scan.batch_states.join(', '))+'</p>':'')+
     (scan.uncertain?'<p>Unconfirmed usage. Further reviews are blocked for this scan.</p>':'')+
-    scan.warnings.map(w=>'<p>'+e(w)+'</p>').join('')+
+    (scan.warnings.length?'<details><summary>Skipped repositories ('+scan.warnings.length+')</summary>'+scan.warnings.map(w=>'<p>'+e(w)+'</p>').join('')+'</details>':'')+
     (selected.map(renderLead).join('')||'<p>No leads qualified for review.</p>')+
     (others.length?`<details><summary>Other leads (${others.length}) ${icon('down')}</summary>${others.map(renderLead).join('')}</details>`:''));
-}
-function discovery() {
-  const q=state.queue;
-  page.innerHTML=`<h1>Discovery</h1><div class="stack">
-    <section>${stats([['Repositories',q.repos.length],['Contributors',q.contributors.length],['Inspected issues',q.issues.length],['Ready',q.ready]])}</section>
-    ${opportunityPanel(q.opportunities)}
-    ${panel('patches','Issue evaluations',table(['Repository','Issue','Assessment','Reason'],q.issues.map(i=>[
-      e(i.repo),'#'+i.number+' '+e(i.title),badge(i.status),e(i.reason)])))}
-    <details><summary>Contributor list · ${q.contributors.length} ${icon('down')}</summary>
-    <p>${q.contributors.map(e).join(', ')||'Add a GitHub login per line in data/contributers.md to seed discovery.'}</p></details>
-    ${panel('discovery','Repository queue',`<input id="filter" type="search" placeholder="Filter repositories" aria-label="Filter repositories"><div id="repoList"></div>`)}
-  </div>`;
-  const search=$('#filter');
-  search.oninput=()=>$('#repoList').innerHTML=table(['Repository','Contributors','Evaluation','Outcome'],
-    q.repos.filter(r=>r.name.toLowerCase().includes(search.value.toLowerCase())).map(r=>[
-      e(r.name),r.checked?'Checked':'Pending',r.processed?'Complete':'Queued',e(r.reason)||'—']));
-  search.oninput();
-}
-function runs() {
-  page.innerHTML='<h1>Runs</h1><section>'+table(['Run','Started','Duration','Approved','Status','Reported tokens'],state.runs.map(r=>[
-    `<a class="link" href="#runs/${r.id}">#${r.id} ${icon('arrow')}</a>`, stamp(r.started),duration((r.ended||Date.now()/1000)-r.started),
-    r.approved+' / '+r.config.target_patches,badge(r.status),fmt(r.tokens)
-  ]),'Your run history will appear here.')+'</section>';
 }
 async function inspect(job,run) {
   const entry=state.jobs.find(j=>j.id===job && (j.run||0)===run);
   modal(entry.repo+' #'+entry.issue,'<p>Loading patch…</p>');
+  const id=requestId;
   try {
     const artifact=await api('patch/'+job+'?run='+run);
+    if(requestId!==id) return;
     const counts=d=>Object.entries(d).map(([k,n])=>n+' '+e(k)).join(', ')||'—';
     $('#modal').innerHTML=`<small>${e(entry.sha)} · ${e(artifact.model)}</small>`+
       artifact.attempts.map((a,i)=>`<details ${i===artifact.attempts.length-1?'open':''}>
@@ -369,57 +290,298 @@ async function inspect(job,run) {
         <p>${e(a.summary)}</p>
         ${a.findings.map(f=>`<p><b>${e(f.path)} · line ${e(f.line)}</b> ${e(f.problem)} ${e(f.recommendation)}</p>`).join('')}
         <pre class="diff">${a.diff.split('\n').map(l=>`<span class="${l.startsWith('+')?'add':l.startsWith('-')?'del':''}">${e(l)}</span>`).join('\n')}</pre></details>`).join('');
-  } catch(err) {$('#modal').textContent=err.message;}
+  } catch(err) {if(requestId===id) $('#modal').textContent=err.message;}
+}
+
+const busy=()=>starting || state.active!=null || state.search?.status==='running';
+const external=(path,title)=>`<a class="external" href="https://github.com/${e(path)}" target="_blank" rel="noopener noreferrer">${e(title)}</a>`;
+const repoLink=repo=>`<span class="identity">${icon('repo')}${external(repo,repo)}</span>`;
+const clock=t=>new Date(t*1000).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
+const day=t=>new Date(t).toLocaleDateString('en-US',{month:'short',day:'numeric',year:'numeric'});
+const tabs=(items,active)=>`<div class="tabs">${items.map(([id,name,count])=>
+  `<button data-tab="${id}" aria-pressed="${active===id}">${name}${count==null?'':`<span>${fmt(count)}</span>`}</button>`).join('')}</div>`;
+const blank=text=>`<div class="empty">${text}</div>`;
+
+function selectedBatch() {
+  const id=Number(location.hash.split('/')[1]);
+  return state.runs.find(r=>r.id===id)||state.runs.find(r=>r.id===state.active)||state.runs[0];
+}
+function related(job,run,pulls) {
+  return pulls.filter(p=>p.status!=='DRAFT' && p.repo.toLowerCase()===job.repo.toLowerCase()
+    && p.issues.includes(job.issue) && Date.parse(p.created)>=run.started*1000);
+}
+function jobs(list,r) {
+  if (!r && !list.length) return blank('No saved patches yet.');
+  return table(['Repository','Issue','Outcome','Attempts','Patch'],list.map(j=>{
+    const issue=state.queue.issues.find(i=>i.repo===j.repo && i.number===j.issue);
+    const links=r?related(j,r,historyData.pulls):[];
+    const info=j.detail && j.status!=='APPROVED' && j.detail!==r?.reason?
+      `<details class="reason"><summary>Details</summary><p>${e(j.detail)}</p></details>`:'';
+    return [repoLink(j.repo),external(j.repo+'/issues/'+j.issue,'#'+j.issue+(issue?' '+issue.title:'')),
+      badge(j.status)+info+links.map(p=>external(p.repo+'/pull/'+p.number,'PR #'+p.number)).join(' '),
+      fmt(j.attempts),j.directory && j.has_patch!==false?`<button class="link" data-job="${j.id}" data-run="${j.run||0}">Inspect ${icon('arrow')}</button>`:'—'];
+  }),'No issues attempted in this batch.');
+}
+function activity(r) {
+  return `<div class="events">${r.events.map(item=>`<div><time>${clock(item.created)}</time>
+    <b>${e(label(item.stage))}</b><span>${e(item.message)}</span></div>`).join('')||blank('No activity yet.')}</div>`;
+}
+function details(r) {
+  const c=r.config;
+  modal('Batch #'+r.id, row('Started',stamp(r.started))+(r.ended?row('Ended',stamp(r.ended)):'')+
+    [['calls','max_calls'],['attempts','max_attempts'],['tokens','max_tokens'],['screened','max_repos']].map(([k,max])=>
+      row(limits[max][0],fmt(r[k])+' / '+fmt(c[max]))).join('')+
+    (r.missing_usage||r.pending?'<p>Some usage is pending or unavailable.</p>':'')+
+    `<details><summary>Configuration ${icon('down')}</summary><pre>${e(JSON.stringify(c,null,2))}</pre></details>`);
+}
+function batchSummary(r,list) {
+  const stages=['discovery','screening','engineering','testing','review'];
+  const translate=s=>({evaluation:'screening',screening_skipped:'screening',eligibility:'screening',preflight:'engineering'})[s]||s;
+  const visited=new Set(r.events.map(i=>translate(i.stage)));
+  const phase=r.events.map(i=>translate(i.stage)).find(stage=>stages.includes(stage));
+  const current=list.find(j=>j.status==='RUNNING');
+  const rejected=list.filter(j=>j.status==='REJECTED').length+screened(r).filter(i=>i.status==='REJECTED').length;
+  const blocked=list.filter(j=>j.status==='BLOCKED').length;
+  const submitted=new Set(list.flatMap(j=>related(j,r,historyData.pulls)).map(p=>p.repo+'#'+p.number)).size;
+  const metrics=[['Approved',fmt(r.approved)+' <em>/ '+fmt(r.config.target_patches)+'</em>'],
+    ['Rejected',rejected],['Blocked',blocked],['<a href="#history" title="Non-draft PRs opened since this batch started that link to its issues">Submitted ↗</a>',historyData.updated?submitted:'—'],['Tokens',r.pending||r.missing_usage?(r.tokens?fmt(r.tokens)+'+':'—'):fmt(r.tokens)]];
+  const note=r.reason || (current ? current.repo+' #'+current.issue : r.events[0]?.message);
+  return `<section class="batch">
+    <div class="line">
+      <div class="cluster"><select id="batch" aria-label="View batch">${state.runs.map(b=>opt(b.id,'Batch #'+b.id,r.id)).join('')}</select>
+        ${badge(r.status)}<small>${day(r.started*1000)}</small></div>
+      <div class="cluster"><time data-start="${r.ended?0:r.started}">${icon('runs')}<span>${duration((r.ended||Date.now()/1000)-r.started)}</span></time>
+      <button class="link" id="details">Details ${icon('arrow')}</button></div>
+    </div>
+    <div class="stages">${stages.map(s=>`<span class="${s===phase?'now '+r.status:visited.has(s)?'visited':''}">${label(s)}</span>`).join('')}</div>
+    <div class="metrics">${metrics.map(([title,value])=>`<div><small>${title}</small><strong>${value}</strong></div>`).join('')}</div>
+    ${note?`<div class="outcome"><span class="signal ${r.status}"></span><span>${e(note)}</span></div>`:''}
+  </section>`;
+}
+function screened(r) {
+  return state.queue.issues.filter(i=>r?.screened_repos?.includes(i.repo.toLowerCase()));
+}
+function screeningResults(r) {
+  const deferred=r?.deferred_repos||[];
+  const issues=screened(r);
+  const evaluations=issues.length||!deferred.length?issueTable(issues):'';
+  return evaluations+(deferred.length?table(['Repository','Screening'],deferred.map(name=>
+    [repoLink(name),'Manual verification plan required'])):'');
+}
+function dashboard() {
+  const r=selectedBatch(), q=state.queue;
+  const list=state.jobs.filter(j=>r && j.run===r.id);
+  const patches=state.jobs.filter(j=>j.directory && j.has_patch!==false && j.status!=='RUNNING');
+  const actions=state.active!=null ? (r?.id===state.active?controls(r):'<a class="link" href="#dashboard">View active batch</a>') :
+    `${r?controls(r):''}<button class="target" id="target" title="Run settings">${fmt(state.defaults.target_patches)} patch${state.defaults.target_patches===1?'':'es'} ${icon('down')}</button>
+    <button class="primary" id="run" ${busy()?'disabled':''}>${icon('play')}${starting?'Starting…':'Run'}</button>`;
+  page.innerHTML=`<div class="headline"><h1>Dashboard</h1><div class="controls">${actions}</div></div>
+    ${state.search?.status==='running'?'<a class="notice" href="#repositories">Discovery in progress · View search</a>':''}
+    ${retryOnce?'<p>Retry blocked jobs enabled for the next batch.</p>':''}
+    ${r?batchSummary(r,list):`<section class="batch empty"><h2>Ready to run</h2>
+      <p>${fmt(q.ready)} ready issues · ${fmt(q.repos.filter(x=>!x.processed).length)} repositories in the queue</p>
+      <a class="link" href="#repositories">Explore repositories ${icon('arrow')}</a></section>`}
+    <div class="toolbar">${tabs([['jobs','Batch results',list.length],['screened','Screening'],['activity','Activity'],['patches','All patches',patches.length]],tab)}
+      ${r?`<small>${fmt(r.screened)} repositories screened${r.deferred_repos?.length?` · ${fmt(r.deferred_repos.length)} deferred`:''}</small>`:''}</div>
+    <div class="results">${tab==='patches'?jobs(patches):tab==='screened'?screeningResults(r):tab==='activity'&&r?activity(r):r?jobs(list,r):blank('No batches yet.')}</div>`;
+  if ($('#batch')) {
+    $('#batch').onchange=ev=>{tab='jobs';location.hash='dashboard/'+ev.target.value;};
+    $('#details').onclick=()=>details(r);
+  }
+  if ($('#target')) $('#target').onclick=settings;
+  if ($('#run')) $('#run').onclick=()=>submitRun('runs',{...state.defaults,retry_blocked:retryOnce});
+  page.querySelectorAll('[data-action]').forEach(b=>b.onclick=()=>submitRun('runs/'+r.id+'/'+b.dataset.action,{}));
+}
+async function submitRun(url,body) {
+  if(starting) return;
+  starting=true;
+  page.querySelectorAll('.controls button').forEach(b=>b.disabled=true);
+  if(url==='runs') $('#run').textContent='Starting…';
+  try {
+    const result=await api(url,body);
+    if(url==='runs') retryOnce=false;
+    starting=false;
+    if(result.id) {tab='jobs'; location.hash='dashboard/'+result.id;}
+    await refresh();
+  } catch(err) {
+    starting=false;
+    render();
+    alertUser(err.message);
+  }
+}
+
+function filterBox(placeholder) {
+  return `<label class="filter">${icon('search')}<input id="filter" type="search" aria-label="${placeholder}" placeholder="${placeholder}" value="${e(search)}"></label>`;
+}
+function listPage(items,headers,renderRow,empty) {
+  const body=$('#results');
+  if(offset>=items.length) offset=0;
+  const end=Math.min(items.length,offset+pageSize);
+  body.innerHTML=table(headers,items.slice(offset,end).map(renderRow),search?'No matching results.':empty)+
+    (items.length>pageSize?`<div class="pager"><small>${offset+1}–${end} of ${fmt(items.length)}</small>
+      <button data-move="-1" ${offset?'':'disabled'}>Previous</button>
+      <button data-move="1" ${end<items.length?'':'disabled'}>Next</button></div>`:'');
+}
+function matches(text) {
+  return text.toLowerCase().includes(search.trim().toLowerCase());
+}
+function showLists() {
+  const q=state.queue;
+  if(view==='history') {
+    const rows=historyData.pulls.filter(p=>(statusFilter==='ALL'||p.status===statusFilter)&&matches(p.repo+' #'+p.number+' '+p.title));
+    listPage(rows,['Pull request','Repository','Status','Opened'],p=>[
+      external(p.repo+'/pull/'+p.number,p.title)+` <small>#${e(p.number)}</small>`,
+      repoLink(p.repo),badge(p.status),day(p.created)],syncing?'Loading pull requests…':
+        historyData.updated?'No pull requests in this view.':'Refresh to load your public pull requests.');
+  } else if(source==='contributors') {
+    listPage(q.contributors.filter(matches),['Contributor',''],name=>[
+      `<span class="identity">${icon('person')}${external(name,'@'+name)}</span>`,
+      `<button class="link" data-login="${e(name)}" ${busy()?'disabled':''}>Find repositories ${icon('arrow')}</button>`],
+      'No contributors yet. Search repositories to find outside contributors.');
+  } else {
+    listPage(q.repos.filter(r=>matches(r.name)),['Repository','Contributors','Evaluation',''],r=>{
+      const issues=q.issues.filter(i=>i.repo.toLowerCase()===r.name.toLowerCase());
+      return [repoLink(r.name),r.checked?'Checked':'Pending',
+        badge(issues.some(i=>i.ready)?'READY':r.processed?'SCREENED':'QUEUED'),
+        issues.length||r.reason?`<button class="link" data-repo="${e(r.name)}">Details ${icon('arrow')}</button>`:''];
+    },'No repositories yet. Search by GitHub contributor to get started.');
+  }
+}
+function repository(name) {
+  const issues=state.queue.issues.filter(i=>i.repo.toLowerCase()===name.toLowerCase());
+  const repo=state.queue.repos.find(r=>r.name===name);
+  modal(name,`<p>${e(repo?.reason)}</p>`+issueTable(issues));
+}
+function issueTable(items) {
+  return table(['Issue','Assessment','Reason'],items.map(i=>[
+    external(i.repo+'/issues/'+i.number,'#'+i.number+' '+i.title),badge(i.status),e(i.reason)]),'No issue evaluations.');
+}
+function repositories() {
+  const q=state.queue, task=state.search;
+  page.innerHTML=`<div class="headline"><h1>Repositories</h1><div class="controls">
+    <button id="people" ${busy()?'disabled':''}>${icon('person')}Find contributors</button>
+    <button class="primary" id="find" ${busy()?'disabled':''}>${icon('search')}Find repositories</button>
+    </div></div>
+    ${task?`<p role="status" class="notice ${task.status}">${e(task.message)}</p>`:''}
+    ${state.active?'<a class="notice" href="#dashboard">Discovery is in use by the running batch.</a>':''}
+    <div class="toolbar">${tabs([['repositories','Repositories',q.repos.length],['contributors','Contributors',q.contributors.length]],source)}
+    ${filterBox('Search '+source)}</div>
+    <div id="results" class="results ${source}"></div>
+    <div class="foot"><button id="leads" class="link">Opportunity shortlist ${icon('arrow')}</button>
+    <button id="issues" class="link">Issue evaluations (${q.issues.length}) ${icon('arrow')}</button></div>`;
+  $('#find').onclick=()=>find('repositories');
+  $('#people').onclick=()=>find('contributors');
+  $('#leads').onclick=()=>modal('Discovery',opportunityPanel(q.opportunities));
+  $('#issues').onclick=()=>modal('Issue evaluations',issueTable(q.issues));
+  showLists();
+}
+function find(kind,login='') {
+  const repos=kind==='repositories', c=state.defaults;
+  modal('Find '+kind,`<form id="searchForm">${repos?`<label>GitHub contributor<input id="login" maxlength="39" pattern="[A-Za-z0-9\\-]+" placeholder="All saved contributors" value="${e(login)}" ${state.queue.contributors.length?'':'required'}></label>
+    <p>Look for active repositories with recent merged PRs from at least five authors.</p>`:
+    `<p>Check up to ${fmt(c.scan_size)} repositories and ${fmt(c.checks)} contributors. Add contributors with at least ${c.min_merges} merged PRs across ${c.min_repos} repositories in the last ${c.days} days.</p>`}
+    <button class="primary">Find ${kind}</button></form>`);
+  $('#searchForm').onsubmit=async ev=>{
+    ev.preventDefault();
+    const b=ev.target.querySelector('button');
+    b.disabled=true;
+    try {
+      const login=$('#login')?.value.trim()||'';
+      await api('discovery/'+kind+'?login='+encodeURIComponent(login),{});
+      $('dialog').close();
+      source=kind; search=''; offset=0;
+      await refresh();
+    } catch(err){b.disabled=false;alertUser(err.message);}
+  };
+}
+function historyPage() {
+  const h=historyData;
+  const groups=[['ALL','All'],['OPEN','Open'],['MERGED','Merged'],['CLOSED','Closed'],['DRAFT','Drafts']];
+  const counts=groups.map(([id,name])=>[id,name,h.pulls.filter(p=>id==='ALL'||p.status===id).length]);
+  page.innerHTML=`<div class="headline"><h1>Pull requests</h1>
+    <button id="sync" ${syncing?'disabled':''}>${icon('refresh')}${syncing?'Refreshing…':'Refresh'}</button></div>
+    ${h.updated?`<p class="meta">Public contributions by ${external(h.login,'@'+h.login)} · Updated ${e(new Date(h.updated).toLocaleString())}</p>`:''}
+    <div class="toolbar">${tabs(counts,statusFilter)}${filterBox('Search pull requests')}</div>
+    <div id="results" class="results"></div>`;
+  $('#sync').onclick=syncHistory;
+  showLists();
+}
+async function syncHistory() {
+  if(syncing) return;
+  syncing=true;
+  render();
+  let error;
+  try {historyData=await api('history',{});}
+  catch(err){error=err;}
+  finally {
+    syncing=false;
+    render();
+    if(error) alertUser(error.message);
+  }
 }
 function render() {
-  if (!state) return;
-  const [hash,id]=location.hash.slice(1).split('/');
-  view=views.includes(hash)||hash==='new'?hash:'overview';
-  editing=false;
+  if(!state) return;
+  const hash=location.hash.slice(1).split('/')[0];
+  view=hash==='discovery'?'repositories':['repositories','history'].includes(hash)?hash:'dashboard';
   alertUser();
-  const run=id?state.runs.find(r=>r.id===Number(id)):state.runs.find(r=>r.id===state.active)||state.runs[0];
-  const create=view==='new'||(view==='overview'&&!run);
-  $('nav').innerHTML=views.map(v=>`<a href="#${v}" class="${v===(create?'overview':view)?'selected':''}">${icon(v)}${label(v)}</a>`).join('');
-  $('#crumb').textContent='Workspace   /   '+label(create?'overview':view);
-  $('#new').hidden=create||Boolean(state.active);
-  if (create && !state.active) form();
-  else if (create && run) overview(run);
-  else if (view==='settings') form(true);
-  else if (view==='discovery') discovery();
-  else if (view==='runs' && !id) runs();
-  else if (view==='patches') {
-    page.innerHTML='<h1>Patches</h1><section>'+jobs(state.jobs.filter(j=>j.directory && j.status!=='RUNNING'))+'</section>';
-  } else if (run) overview(run);
-  else runs();
+  for(const link of document.querySelectorAll('nav a')) {
+    if(link.hash==='#'+view) link.setAttribute('aria-current','page');
+    else link.removeAttribute('aria-current');
+  }
+  $('#settings').disabled=false;
+  if(view==='dashboard') dashboard();
+  else if(view==='repositories') repositories();
+  else historyPage();
+  if($('#filter')) $('#filter').oninput=ev=>{search=ev.target.value;offset=0;showLists();};
 }
 let sequence=0;
-async function refresh(force=false) {
+async function refresh() {
   const n=++sequence;
   try {
     const next=await api('state');
-    if (sequence!==n) return;
+    if(n!==sequence) return;
+    const focused=document.activeElement?.id==='filter';
+    const position=focused?$('#filter').selectionStart:null;
     state=next;
-    if (force||!editing) {
-      const filter=$('#filter')?.value, details=[...page.querySelectorAll('details')].map(d=>d.open);
-      render();
-      if (filter && $('#filter')) {$('#filter').value=filter; $('#filter').oninput();}
-      if (!force) page.querySelectorAll('details').forEach((d,i)=>{ if (details[i]!=null) d.open=details[i]; });
+    render();
+    if(!('search' in next)) alertUser('Restart David to load the new discovery and pull request controls.');
+    if(focused && $('#filter')) {
+      $('#filter').focus({preventScroll:true});
+      $('#filter').setSelectionRange(position,position);
     }
   } catch(err){alertUser(err.message);}
 }
-$('#new').onclick=()=>go('new');
+$('#settings').innerHTML=icon('settings');
+$('#settings').onclick=settings;
 $('#close').onclick=()=>$('dialog').close();
 page.onclick=ev=>{
-  const b=ev.target.closest('[data-job]');
-  if (b) inspect(Number(b.dataset.job),Number(b.dataset.run));
+  const b=ev.target.closest('button');
+  if(!b) return;
+  const d=b.dataset;
+  if(d.job) inspect(Number(d.job),Number(d.run));
+  if(d.login) find('repositories',d.login);
+  if(d.repo) repository(d.repo);
+  if(d.move){offset+=Number(d.move)*pageSize;showLists();$('#filter').scrollIntoView({block:'nearest'});}
+  if(d.tab) {
+    if(view==='dashboard') tab=d.tab;
+    if(view==='repositories') {source=d.tab;search='';}
+    if(view==='history') statusFilter=d.tab;
+    offset=0;
+    render();
+  }
 };
-window.onhashchange=()=>{ $('dialog').close(); render(); };
+window.onhashchange=()=>{
+  $('dialog').close();
+  search='';offset=0;tab='jobs';
+  render();
+};
 setInterval(()=>{
   const time=$('[data-start]');
-  if (Number(time?.dataset.start)>0) time.textContent=duration(Date.now()/1000-Number(time.dataset.start));
+  if(Number(time?.dataset.start)>0) time.querySelector('span').textContent=duration(Date.now()/1000-Number(time.dataset.start));
 },1000);
 const stream=new EventSource('/api/events');
-stream.onopen=()=>{$('#connection').textContent='Local server online'; $('.dot').classList.remove('offline');};
+stream.onopen=()=>{$('#connection').textContent='Online'; $('.dot').classList.remove('offline');};
 stream.onmessage=()=>refresh();
-stream.onerror=()=>{$('#connection').textContent='Reconnecting…'; $('.dot').classList.add('offline');};
-refresh(true);
+stream.onerror=()=>{$('#connection').textContent='Reconnecting'; $('.dot').classList.add('offline');};
+api('history').then(h=>{historyData=h;render();}).catch(()=>{});
+refresh();

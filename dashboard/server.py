@@ -18,13 +18,15 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 import uvicorn
 
 import david
-from dashboard import data
-from engineering import agent, postgres, sandbox
+from dashboard import actions, data
+from discovery.find_repos import exclusive_update
+from engineering import agent, offline, postgres, sandbox
 from engineering.providers import select_model
 from orchestration.runs import Options
 from orchestration.state import state
 
 
+UNIVERSAL = os.name == "nt"
 HOST = "127.0.0.1"
 PORT = 8765
 ORIGIN = f"http://{HOST}:{PORT}"
@@ -48,20 +50,24 @@ def environment(root, options):
     for role in ("evaluation", "review"):
         name = getattr(options, role + "_model") or catalog["default"]
         checks[role.capitalize() + " model"] = bool(name and (not catalog["models"] or name in catalog["models"]))
-    try:
-        tags = subprocess.check_output(["docker", "image", "ls", "--format", "{{.Repository}}:{{.Tag}}"],
-                                       text=True, stderr=subprocess.DEVNULL, timeout=12).splitlines()
-        checks["Docker"] = True
-    except (OSError, subprocess.SubprocessError):
-        checks["Docker"], tags = False, []
-    images = {runtime: tag in tags for runtime, tag in sandbox.IMAGES.items()}
-    images["postgres"] = postgres.IMAGE in tags
-    checks["Runtime image"] = (any(images[k] for k in ("python", "php")) if options.runtime == "auto"
-                               else images[options.runtime])
-    if options.postgres:
-        checks["PostgreSQL"] = images["postgres"]
+    if UNIVERSAL:
+        images = {"python": offline.available()}
+        checks["Universal Python runner"] = images["python"]
+    else:
+        try:
+            tags = subprocess.check_output(["docker", "image", "ls", "--format", "{{.Repository}}:{{.Tag}}"],
+                                           text=True, stderr=subprocess.DEVNULL, timeout=12).splitlines()
+            checks["Docker"] = True
+        except (OSError, subprocess.SubprocessError):
+            checks["Docker"], tags = False, []
+        images = {runtime: tag in tags for runtime, tag in sandbox.IMAGES.items()}
+        images["postgres"] = postgres.IMAGE in tags
+        checks["Runtime image"] = (any(images[k] for k in ("python", "php")) if options.runtime == "auto"
+                                   else images[options.runtime])
+        if options.postgres:
+            checks["PostgreSQL"] = images["postgres"]
     with state(data.database(root), readonly=True) as db:
-        queue = data.discovery(root, db, options.retry_blocked, options.runtime)
+        queue = data.discovery(root, db, options.retry_blocked, "python" if UNIVERSAL else options.runtime)
     pending = sum(not r["processed"] for r in queue["repos"])
     checks["Queue"] = bool(queue["ready"] or options.max_repos and (
         pending or options.discover_repos and (queue["contributors"] or
@@ -80,6 +86,8 @@ async def models(provider, options=None):
 
 async def diagnostics(root, options):
     result = await asyncio.to_thread(environment, root, options)
+    if UNIVERSAL:
+        return result
     try:
         await models(options.provider, options)
     except Exception:
@@ -102,6 +110,31 @@ class Worker:
         self.lock = threading.Lock()
         self.thread = self.active = None
         self.request = ""
+        self.search = None
+
+    def find(self, kind, options, login):
+        with self.lock:
+            if self.thread and self.thread.is_alive():
+                raise HTTPException(409, "A batch or search is already active")
+
+            def update(message, status="running"):
+                self.search = dict(kind=kind, status=status, message=message)
+
+            def work():
+                try:
+                    with exclusive_update(data.database(self.root)):
+                        result = actions.discover(self.root, kind, options, login, update)
+                except (ValueError, OSError, RuntimeError, KeyError) as exc:
+                    update(str(exc)[:250], "failed")
+                except Exception:
+                    update("Discovery failed. Check the local server.", "failed")
+                else:
+                    update(result, "done")
+
+            update("Connecting to GitHub…")
+            self.thread = threading.Thread(target=work, name="david-discovery")
+            self.thread.start()
+            return self.search
 
     def start(self, options, resume=None):
         with self.lock:
@@ -118,7 +151,7 @@ class Worker:
             def work():
                 try:
                     with state(data.database(self.root)) as db:
-                        asyncio.run(david.run_target(self.root, db, options, resume=resume,
+                        asyncio.run(david.run_target(self.root, db, options, resume=resume, universal=UNIVERSAL,
                                                      control=lambda: self.request, started=started))
                 except Exception as exc:
                     result["error"] = str(exc)
@@ -145,6 +178,7 @@ class Worker:
 
 def application(root):
     worker = Worker(root)
+    syncing = threading.Lock()
     token = secrets.token_hex(32)
 
     @asynccontextmanager
@@ -188,8 +222,30 @@ def application(root):
         # A worker only clears active after committing the final outcome. Observe
         # it first so a slow snapshot cannot advertise an idle, unfinished run.
         active, request = worker.active, worker.request
-        return dict(**data.snapshot(root), token=token, active=active,
+        return dict(**data.snapshot(root), token=token, active=active, search=worker.search, universal=UNIVERSAL,
                     request=request if active else "")
+
+    @app.post("/api/discovery/{kind}")
+    def discover(kind: Literal["contributors", "repositories"], login: str = ""):
+        if len(login) > 39:
+            raise HTTPException(422, "Invalid GitHub login")
+        options = Options.model_validate(data.snapshot(root)["defaults"])
+        return worker.find(kind, options, login.strip())
+
+    @app.get("/api/history")
+    def history():
+        return actions.history(root)
+
+    @app.post("/api/history")
+    def sync():
+        if not syncing.acquire(blocking=False):
+            raise HTTPException(409, "History refresh already in progress")
+        try:
+            return actions.sync_history(root)
+        except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
+            raise HTTPException(503, "Could not refresh pull requests. Check GitHub access and retry.")
+        finally:
+            syncing.release()
 
     @app.get("/api/models/{provider}")
     async def model_list(provider: Literal["agy", "copilot"]):
@@ -252,7 +308,7 @@ async def updates(root, worker, app):
     tick = 0
     with state(data.database(root), readonly=True) as db:
         while not app.state.closing:
-            key = (db.execute("PRAGMA data_version").fetchone()[0], worker.active, worker.request)
+            key = (db.execute("PRAGMA data_version").fetchone()[0], worker.active, worker.request, worker.search)
             if last != key:
                 row = db.execute("SELECT * FROM events ORDER BY id DESC LIMIT 1").fetchone()
                 yield "data: " + json.dumps(dict(row) if row else {}) + "\n\n"

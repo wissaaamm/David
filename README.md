@@ -117,13 +117,13 @@ The tests use simulated model responses. Queue preview and status work offline. 
 
 With the virtual environment active, use `python -m david ui`. David opens [the local dashboard](http://127.0.0.1:8765). Add `--no-browser` to launch the server without opening a tab. Keep the terminal open while David works. You can close the browser and reconnect at any time.
 
-1. Follow the [live setup](#live-setup) below. On **Overview**, select **New run** or use the form shown on first launch. Enter the number of verified, AI-approved local patches you want.
-2. Choose the evaluator, engineer and reviewer. For Hydrogen Low, select **Antigravity**, **Gemini 4 Hydrogen** and **Low**. Use **Settings** to save defaults.
-3. Review the suggested budget. Each requested patch adds 3 engineering attempts, 12 model sessions, 200,000 reported tokens and 10 repository evaluations. **Advanced settings** lets you edit the totals, runtime, discovery rules and repair limit.
-4. **Preview run** checks logins, account models, Docker images and the local queue without sending an engineering prompt. **Start run** confirms live use of GitHub and model quotas. A run can finish below target when it exhausts a limit or the queue.
-5. Follow progress on **Overview**, inspect repository decisions in **Discovery**, and revisit configurations and outcomes in **Runs**. **Patches** shows the diff, before-and-after test counts and review findings for each available attempt.
+- **Dashboard** shows the current batch, previous batches, screening decisions, activity and patch evidence. Use the target button or settings icon to choose the number of approved patches, providers and limits. **Run** checks the environment and starts a live batch with these settings. This can consume model and GitHub quota. Approved patches stay local.
+- **Repositories** lists queued repositories and contributors. Find repositories from a single GitHub username or all saved contributors. Find contributors from recent outside merges in queued projects. These searches share the batch worker. The opportunity shortlist and issue evaluations are available below the list.
+- **Pull requests** shows the signed-in account's public PRs to other owners. Use **Refresh** to update the local snapshot. Search by repository, title or number and filter by status. The dashboard counts non-draft PRs opened since the selected batch started that explicitly link to its issues through GitHub closing references. The count can miss unlinked PRs. A local approval alone never counts as a submission.
 
-**Pause** finishes the active issue. **Stop** prevents further work at the next safe checkpoint. Resume paused or interrupted runs from **Runs** with the same limits and cumulative usage. An unconfirmed provider call requires inspection before explicitly retrying in a new run. Only one worker can run at a time.
+On Windows, the dashboard checks the universal Python runner before launch. READY issues must still match the pinned source and pass the current policy and competition checks. Engineering uses the evaluation model for the regression and a single focused edit, followed by independent verification and the selected reviewer. The dashboard preserves the other provider settings for the original CLI workflow. The standalone opportunity scanner also accepts source leads without issue numbers.
+
+**Pause** finishes the active issue. **Stop** prevents further work at the next safe checkpoint. Resume paused or interrupted batches using the batch selector. Unconfirmed calls require inspection before retry. Only one worker can run at a time.
 
 ### Live setup
 
@@ -187,7 +187,22 @@ python -m david opportunities --scan 50 --same-as 5 --model MODEL_ID --max-token
 python -m david opportunities --resume 2
 ```
 
-Use the ID printed for your scan when resuming. Resume continues only the review of saved leads using the original model and remaining budget. Open **Discovery** in the dashboard and refresh after a scan. The shortlist shows the evidence, proposed check, score breakdown, estimated difficulty and review verdict. A lead never becomes an engineering assignment automatically.
+Use the ID printed for your scan when resuming. By default, resume continues the review of saved leads using the original model and remaining discovery budget. Open **Discovery** in the dashboard and refresh after a scan. The shortlist shows the evidence, proposed check, score breakdown, estimated difficulty and review verdict.
+
+### From discovery to a local patch
+
+Opt in with `--engineer` on a new scan or a saved review. These commands consume model quota. The second example uses the saved shortlist and rechecks live evidence for each selected lead.
+
+```powershell
+python -m david opportunities --scan 50 --same-as 9 --model MODEL_ID --engineer --max-tokens 100000 --progress
+python -m david opportunities --resume 10 --engineer --max-tokens 100000 --json
+```
+
+David investigates eligible `INVESTIGATE` verdicts, including leads without issue numbers. It refreshes policy, competing work and source evidence, checks the commit and asks for a root cause, observable failure and regression plan. Changed evidence requires a fresh scan. Features and unmeasured optimizations do not qualify as correctness fixes.
+
+The automatic route currently covers focused Python edits with existing pytest coverage and dependencies available offline. Other runtimes retain their investigation and require a manual plan. This route uses the Windows universal runner under `Documents/OpenSource/infra/docker` and stages an inert archive under `Documents/OpenSource/repos`. It needs the Python image. It never installs dependencies or falls back to a host test command. The model proposes a new test first. Only a matching failure unlocks an implementation edit. Independent verification replays the regression, related tests, full suite and quality checks on fresh snapshots. A separate reviewer checks verified patches. The command stops at local artifacts and leaves the regular issue queue untouched.
+
+See `workspace/benchmarks/scan-ID/report.json` for dispositions, evidence directories and totals. The default limits are 12 combined model sessions, 3 implementation calls and 20,000 reported tokens. Raise `--max-tokens` for larger investigations. Limits apply between calls. Resume reuses matching completed calls and stops on unknown usage. Tokens per verified patch include discovery, investigation, failed attempts and review. Cached verdicts add no new usage. With zero verified patches or missing usage the rate is unavailable. Approval is counted separately.
 
 ### How leads qualify
 

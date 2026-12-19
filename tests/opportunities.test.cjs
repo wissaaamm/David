@@ -40,3 +40,63 @@ test('renders the shortlist separately from partial evidence and escapes all tex
     assert.ok(html.includes(value), value);
   }
 });
+
+function ui(expression, data) {
+  context.fixture = data;
+  return vm.runInContext('state=fixture;'+expression,context);
+}
+
+test('batch distinguishes local approvals, linked submissions and missing usage', () => {
+  const job={repo:'org/tool',issue:7,status:'APPROVED'};
+  const pull={repo:'org/tool',number:3,status:'MERGED',issues:[7],created:'2026-12-18T00:00:00Z'};
+  const batch={id:5,approved:1,config:{target_patches:2},pending:1,tokens:0,started:1700000000,
+    status:'BLOCKED',events:[{stage:'blocked'},{stage:'engineering'}],reason:'<img>'};
+  const html=ui('historyData=fixture.history; batchSummary(state.runs[0],state.jobs)',{
+    jobs:[job,job],runs:[batch],queue:{issues:[]},history:{updated:'today',pulls:[
+      pull,{...pull,number:4,status:'DRAFT'},{...pull,number:5,issues:[23]},
+      {...pull,number:6,created:'2020-01-01T00:00:00Z'}]}
+  });
+  assert.match(html,/Submitted .*?<\/a><\/small><strong>1</);
+  assert.match(html,/Tokens<\/small><strong>—</);
+  assert.match(html,/now BLOCKED">Engineering/);
+  assert.doesNotMatch(html,/<img/);
+});
+
+test('a run directory without a diff is not inspectable', () => {
+  const html=ui('jobs(state.jobs,state.runs[0])',{queue:{issues:[]},runs:[{}],
+    jobs:[{repo:'org/tool',issue:2,status:'BLOCKED',directory:'run-1',has_patch:false,attempts:1}]});
+  assert.doesNotMatch(html,/Inspect/);
+});
+
+test('search and status filtering escape pull request titles', () => {
+  const results={};
+  context.document.querySelector=()=>results;
+  const pull={repo:'org/tool',number:44,title:'<img onerror=bad()>',status:'OPEN',created:'2026-12-18'};
+  ui("view='history';search='#44';statusFilter='OPEN';historyData=state.history;showLists()",{
+    history:{pulls:[pull,{...pull,number:45},{...pull,repo:'org/other',status:'CLOSED'}]}
+  });
+  assert.match(results.innerHTML,/org\/tool\/pull\/44/);
+  assert.doesNotMatch(results.innerHTML,/<img|org\/other|pull\/45/);
+});
+
+test('offline dashboard settings present only supported engineering controls', () => {
+  const modal={}, elements={repairs:{},provider:{}};
+  const fields={elements,querySelectorAll:()=>[],addEventListener(){}};
+  context.document.querySelector=s=>({
+    '#modal':modal,'dialog':{showModal(){}},'#setup':fields,
+  }[s]||{});
+  for (const name of ['max_attempts','max_calls','max_tokens','max_repos']) elements[name]={value:1};
+  ui('settings()', {universal:true,defaults:{target_patches:1},codex:{models:[]}});
+  assert.match(modal.innerHTML,/offline Python runner/);
+  assert.doesNotMatch(modal.innerHTML,/Antigravity|PostgreSQL|Repair failed/);
+  assert.match(modal.innerHTML,/Save settings/);
+});
+
+test('manual plan deferrals stay visible after the activity window rolls over', () => {
+  const html=ui('screeningResults(state.runs[0])',{
+    runs:[{screened_repos:[],deferred_repos:['org/project']}],queue:{issues:[]}
+  });
+  assert.match(html,/org\/project/);
+  assert.match(html,/Manual verification plan required/);
+  assert.doesNotMatch(html,/No issue evaluations/);
+});
