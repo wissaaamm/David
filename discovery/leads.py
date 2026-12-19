@@ -115,7 +115,7 @@ def is_test(path):
                           r"(^|/)(test_|bench_)|(?:[._](test|spec|bench)|Test)\.", path))
 
 
-def source_paths(source, issues, changed):
+def source_paths(source, issues, changed, *, limit=MAX_FILES):
     hints, references = set(), set()
     for _, issue in issues:
         hints.update(terms(issue["title"]))
@@ -140,7 +140,7 @@ def source_paths(source, issues, changed):
         priority = rank(path)
         ranked.append((*priority[:4], visits[directory], *priority[4:]))
         visits[directory] += 1
-    return [r[-1] for r in sorted(ranked)[:MAX_FILES]], tests
+    return [r[-1] for r in sorted(ranked)[:limit]], tests
 
 
 def test_stem(path):
@@ -177,6 +177,7 @@ class Lead:
     hold: str = ""
     updated: str = ""
     excerpt: str = ""
+    match: dict | None = None
 
     def record(self):
         language = EXTENSIONS.get(PurePosixPath(self.path).suffix, "Unknown")
@@ -193,7 +194,10 @@ class Lead:
                    "impact": 25 if self.kind in ("bug", "correctness") else 20 if self.kind == "performance" else 15,
                    "demand": 20 if self.endorsement else 10 if self.number else 0}
         key = f"issue:{self.number}" if self.number else f"{self.kind}:{self.path}:{self.symbol or self.title}"
-        return dict(asdict(self), key=self.repo.lower() + "/" + key, language=language,
+        fields = asdict(self)
+        if self.match is None:
+            fields.pop("match")
+        return dict(fields, key=self.repo.lower() + "/" + key, language=language,
                     automatic=language in ("Python", "PHP"), status=status, missing=missing,
                     difficulty=difficulty, reasons=reasons, score=sum(reasons.values()))
 
@@ -268,23 +272,23 @@ def locate(issue, windows):
     return matches[0][1:]
 
 
-def issue_lead(repo, commit, kind, issue, windows, tests):
-    path, line, symbol = locate(issue, windows)
+def issue_lead(repo, commit, kind, issue, windows, tests, *, index=None):
+    hit = index.match(issue) if index is not None else None
+    if index is None:
+        path, line, symbol = locate(issue, windows)
+    else:
+        path, line, symbol = (hit.path, hit.line, hit.symbol) if hit else ("", 0, "")
     endorsement = next((c["url"] for c in issue["comments"]
                         if c["authorAssociation"] in {"OWNER", "MEMBER", "COLLABORATOR"}
                         and ENDORSE.search(c["body"]) and not re.search(r"\b(no|not|never)\b", c["body"], re.I)), "")
     hold = availability(issue)
-    if any(EXISTING_WORK.search(text) for text in [issue["body"], *(c["body"] for c in issue["comments"])]):
-        hold = hold or "Check competing work mentioned in the issue or discussion"
     if issue["older_context_omitted"]:
         hold = hold or "Incomplete discussion or PR history"
-    if any(pr["state"] in ("OPEN", "MERGED") for pr in issue["related_prs"]):
-        hold = hold or "Check related pull request"
     body = issue["body"].strip()
     evidence = body[:420] if len(words(body)) >= 3 and re.search(
         r"\b(?:should|must|expected|actual|return|add|support|allow|fails?|incorrect|slow|allocations?)\b",
         body, re.I) else ""
-    test = test_for(path, tests) if path else ""
+    test = hit.test if hit else test_for(path, tests) if path else ""
     expected = re.search(r"\b(?:expected(?: result| behaviou?r| output)?|should|must)\b"
                          r"[*_: \t-]*\s+([^\s#*][^\n]{0,149})", body, re.I)
     check = ""
@@ -292,9 +296,13 @@ def issue_lead(repo, commit, kind, issue, windows, tests):
         check = f"{test or symbol} — check {expected[1]}"
     elif test and kind == "performance":
         check = f"Match results in {test} and compare runtime for {symbol}"
+    details = None
+    if hit:
+        details = dict(confidence=hit.confidence, reason=hit.reason, callers=hit.callers,
+                       callees=hit.callees, test=hit.test)
     return Lead(repo, commit, kind, issue["title"][:180], path, line, symbol, issue["number"],
                 evidence, check, endorsement, hold, issue["updated_at"],
-                "\n".join(windows[path][line-1:line+4])[:480] if path else "")
+                hit.excerpt if hit else "\n".join(windows[path][line-1:line+4])[:480] if path else "", details)
 
 
 def source_leads(repo, commit, windows, tests):

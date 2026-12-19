@@ -182,6 +182,8 @@ python -m david opportunities --scan 10
 
 # Optional review. Replace MODEL_ID with a supported small Codex model.
 python -m david opportunities --scan 50 --model MODEL_ID --max-tokens 20000 --progress
+# Refresh the same repositories as scan 5, if all are still in the queue.
+python -m david opportunities --scan 50 --same-as 5 --model MODEL_ID --max-tokens 20000 --progress
 python -m david opportunities --resume 2
 ```
 
@@ -191,9 +193,17 @@ Use the ID printed for your scan when resuming. Resume continues only the review
 
 David screens the 30 most recently updated open issues, inspects up to six matching discussions, and checks linked fixes and 30 recently updated open or merged PRs. It defers uncertain licenses and projects whose contribution guide mentions model assistance. Review the current upstream policy and competing work before acting. These checks can miss older PRs or restrictions elsewhere.
 
-David skips repositories whose reported GitHub disk usage exceeds 100 MiB before fetching source. It samples up to 12 implementation files and their first 480 lines at a pinned commit. Issue references, recently changed paths, matching test filenames and directory diversity influence sampling. It looks for TODOs, repeated conditions and possible performance costs such as rebuilding strings inside loops. Pattern matches and test filenames are clues. No benchmark or test runs during discovery.
+Discovery checks maintainer duplicate declarations, similar reports inside the 30-issue sample, timeline references and PR mentions. It also searches for up to two distinctive implementation symbols per repository, with ten results per search. A single additional query checks up to 16 candidate PRs in the upstream repository, including their state, closing links and up to 50 changed paths per PR. The dashboard shows the decisions under Prior work.
 
-Issue matching looks for declarations, uses path and identifier hints, and leaves tied matches unresolved. Common names such as `Start` require a direct reference and matching component or path. David holds reports that mention existing PRs. For identical titles or closely matching reports with corroborating body text, it keeps the best supported candidate and flags the others for duplicate review.
+Linked fixes, assignments, competing implementations, possible partial fixes and incomplete evidence keep their holds. Drafts and open PRs without activity for 90 days are never presumed abandoned. Closed unmerged attempts are historical. For independent performance and TODO leads, an older merged edit to the same function may have a different purpose. When complete file evidence and the PR description support that distinction, David displays the reference as context and preserves the cached assessment. This screening cannot establish semantic equivalence or guarantee that no other fix exists.
+
+David skips repositories whose reported GitHub disk usage exceeds 100 MiB before fetching source. Independent discovery still samples up to 12 implementation files and their first 480 lines at a pinned commit. It looks for TODOs, repeated conditions and possible performance costs such as rebuilding strings inside loops. Pattern matches and test filenames are clues. No benchmark or test runs during discovery.
+
+For issue reports David indexes declarations across the pinned tree, prioritizing files with issue references and interleaving related implementation and test paths. Index limits are 2,400 paths, 16 MiB of source and 400,000 lines per project. The bare clone requests blobs up to 600,000 bytes. Git batch reads disable lazy fetching. The index excludes generated, binary and ignored files. The ignored `workspace/opportunities/indexes` directory holds one replaceable declaration index per repository, keyed by commit and indexed paths. A new scan still checks GitHub and reads the pinned source.
+
+Stack locations, matching string literals and named symbols can identify functions beyond the independent sample. Tied matches remain unresolved. The review card includes bounded source context, a confidence label and possible callers, callees and tests. These are lexical matches, so overloaded functions, nested declarations and dynamic dispatch need manual confirmation. The matching stage makes no model calls.
+
+Issue matching looks for declarations, uses path and identifier hints, and leaves tied matches unresolved. Common names such as `Start` require a direct reference and matching component or path. For distinctive identical titles or closely matching reports with corroborating body text, David flags duplicates. A report with a linked open or merged fix takes precedence so a second report cannot bypass that hold.
 
 David checks unassigned bug reports with failure examples first when choosing the six discussions. Before model review, a lead needs a concrete request or observable cost, a source location and a proposed check. Incomplete and held leads remain visible in the scan history.
 

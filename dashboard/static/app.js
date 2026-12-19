@@ -312,6 +312,10 @@ function opportunityPanel(scan) {
       <p>${score} · Estimated difficulty ${e(r.difficulty)}</p>
       ${r.priority_reason&&!r.deferred?'<p><b>Ranking</b> '+e(r.priority_reason)+'</p>':''}
       <p><b>Source</b> ${where}${r.number?' · '+link(repo+'/issues/'+r.number,'Issue #'+r.number):''}</p>
+      ${r.match?'<p><b>Source match</b> '+e(r.match.reason)+' · '+e(r.match.confidence)+' confidence</p>':''}
+      ${(r.competition||[]).map(p=>'<p><b>Prior work</b> '+(Number.isInteger(p.number)?link(repo+'/pull/'+p.number,'#'+p.number):'')+' · '+e(p.state)+' · '+e(p.decision)+' · '+e(p.reason)+'</p>').join('')}
+      ${r.match?.callers?.length?'<p><b>Possible callers</b> '+e(r.match.callers.join(', '))+'</p>':''}
+      ${r.match?.callees?.length?'<p><b>Possible callees</b> '+e(r.match.callees.join(', '))+'</p>':''}
       ${r.evidence?'<p><b>Evidence</b> '+e(r.evidence)+'</p>':''}
       ${r.endorsement?'<p><b>Maintainer comment</b> '+e(r.endorsement)+'</p>':''}
       ${r.check?'<p><b>Proposed check</b> '+e(r.check)+'</p>':''}

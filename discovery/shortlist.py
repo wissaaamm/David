@@ -80,6 +80,8 @@ def review_priority(r):
         symbol = r["symbol"]
         explicit = (len(symbol) >= 5 and symbol.lower() not in leads.GENERIC and
                     re.search(r"\b" + re.escape(symbol) + r"\b", r["title"] + "\n" + r["evidence"]))
+        if signals and r.get("match", {}).get("confidence") == "high":
+            return 4, "Reported failure with a direct source match"
         if signals and explicit:
             return 4, "Reported failure with a named implementation"
         if signals == 2:
@@ -137,6 +139,11 @@ def rank(records):
 def fingerprint(row, model):
     ranking = {"selection", "assessment", "priority", "priority_reason", "deferred", "cached"}
     payload = {k: v for k, v in row.items() if k not in ranking}
+    prior = prior_work(row)
+    if prior:
+        payload["competition"] = prior
+    else:
+        payload.pop("competition", None)
     # Keep the original cache encoding. Batch capacity is not part of a single verdict.
     schema = object_schema(reviews={**SCHEMA["properties"]["reviews"], "maxItems": 5})
     raw = json.dumps([model, ROLE, PROMPT, schema, UNTRUSTED_NOTICE, payload], sort_keys=True)
@@ -201,10 +208,22 @@ def preview(root, scan=None):
         return snapshot(db, scan)
 
 
+def prior_work(row):
+    # Incidental references stay visible without invalidating an unchanged review.
+    return [n for n in row.get("competition", []) if n["decision"] != "context"]
+
+
 def card(row, index):
     fields = ("repo", "kind", "language", "number", "title", "path", "line", "symbol",
               "evidence", "check", "endorsement", "excerpt")
-    return dict({k: row[k] for k in fields if row[k]}, id=str(index))
+    result = dict({k: row[k] for k in fields if row[k]}, id=str(index))
+    if row.get("match"):
+        result["match"] = {k: v for k, v in row["match"].items() if v}
+    prior = prior_work(row)
+    if prior:
+        result["prior_work"] = [dict(number=n["number"], decision=n["decision"])
+                                for n in prior[:4]]
+    return result
 
 
 def review(db, scan, client):

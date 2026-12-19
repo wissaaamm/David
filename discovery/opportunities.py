@@ -8,11 +8,11 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from discovery import leads, shortlist
+from discovery import competition, leads, retrieval, shortlist
 from discovery.find_repos import (GitHubUnavailable, REPO_LINK, exclusive_update, github_client,
                                   positive_int, read_repos)
 from evaluate.github_evidence import GitHubEvidence
-from evaluate.inspection import BareSource, Codex
+from evaluate.inspection import Codex
 
 QUERY = """
 query($owner: String!, $name: String!) {
@@ -26,7 +26,7 @@ query($owner: String!, $name: String!) {
       }
     }
     pullRequests(first: 30, states: [OPEN, MERGED], orderBy: {field: UPDATED_AT, direction: DESC}) {
-      nodes { title state url }
+      nodes { title state url body }
     }
   }
 }
@@ -44,9 +44,11 @@ BOILERPLATE = {"actual", "expected", "behavior", "behaviour", "result", "issue",
 
 def similar(a, b):
     """Compare two reports from the same repo. Never drop a lead just for sharing a function."""
-    if " ".join(a.title.casefold().split()) == " ".join(b.title.casefold().split()):
-        return True
+    if a.repo.casefold() != b.repo.casefold():
+        return False
     left, right = (leads.words(x.title) - BOILERPLATE for x in (a, b))
+    if " ".join(a.title.casefold().split()) == " ".join(b.title.casefold().split()):
+        return len(left) >= 3 or (bool(a.evidence.strip()) and a.evidence.strip() == b.evidence.strip())
     shared = len(left & right)
     if shared < 4 or shared < 0.60 * min(len(left), len(right)):
         return False
@@ -59,22 +61,34 @@ def similar(a, b):
     return len(common) >= 5 and len(common - (left | right)) >= 2
 
 
-def hold_duplicates(found):
+def hold_duplicates(found, other_issues=()):
     # Keep the best eligible report. Ties prefer the older issue, regardless of API order.
     def order(item):
         row = item.record()
-        return (bool(item.hold), len(row["missing"]), -row["score"], item.number)
+        linked = item.hold in {"An open PR is linked as a fix.", "A merged PR is linked as a fix."}
+        return (not linked, bool(item.hold), len(row["missing"]), -row["score"], item.number)
 
     representatives = []
+    checked = {item.number for item in found}
     for item in sorted((f for f in found if f.number), key=order):
         match = next((other for other in representatives if similar(item, other)), None)
         if match:
             item.hold = item.hold or f"Possible duplicate of #{match.number}"
         else:
             representatives.append(item)
+            # Compare to older open reports outside the six detailed discussions.
+            # Do not treat an issue as available solely because its duplicate is newer.
+            for other in other_issues:
+                if other["number"] >= item.number or other["number"] in checked:
+                    continue
+                prior = leads.Lead(item.repo, item.commit, item.kind, other["title"][:180],
+                                   number=other["number"], evidence=(other.get("body") or "")[:420])
+                if similar(item, prior):
+                    item.hold = item.hold or f"Possible duplicate of #{prior.number}"
+                    break
 
 
-def collect(repo, github, *, source_factory=BareSource):
+def collect(repo, github, *, source_factory=retrieval.DiscoverySource, cache_dir=None):
     if not REPO_LINK.fullmatch("https://github.com/" + repo) or repo.split("/")[-1] in (".", "..", ""):
         raise ValueError("Invalid repository name")
     meta = github.repository(repo, QUERY)
@@ -98,41 +112,46 @@ def collect(repo, github, *, source_factory=BareSource):
         source = source_factory(temp, repo)
         head = github.client.get(f"/repos/{repo}/commits/{source.commit}")
         changed = {file["filename"] for file in head.get("files", [])}
-        paths, tests = leads.source_paths(source, issues, changed)
-        windows = leads.read_windows(source, paths)
-        found = [leads.issue_lead(repo, source.commit, kind, issue, windows, tests)
+        index, windows, tests = retrieval.build(source, repo, issues, changed, cache_dir)
+        found = [leads.issue_lead(repo, source.commit, kind, issue, windows, tests, index=index)
                  for kind, issue in issues]
         found.extend(leads.source_leads(repo, source.commit, windows, tests))
 
     records = {}
     reported = {(lead.path, lead.symbol) for lead in found if lead.number and lead.symbol}
-    for lead in found:
-        for pr in meta["pullRequests"]["nodes"]:
-            overlap = leads.words(pr["title"]) & leads.words(lead.title)
-            if (pr["title"].lower() == lead.title.lower() or len(overlap) >= 3
-                    or (len(lead.symbol) >= 5 and lead.symbol.lower() in leads.words(pr["title"]))):
-                lead.hold = lead.hold or f"Check competing work at {pr['url']}"
-                break
-    hold_duplicates(found)
+    checks = competition.assess(repo, github, found, {i["number"]:i for _, i in issues},
+                                meta["pullRequests"]["nodes"])
+    hold_duplicates(found, meta["issues"]["nodes"])
     for lead in found:
         if not lead.number and (lead.path, lead.symbol) in reported:
             continue
         record = lead.record()
+        notes = checks.get(lead.number or (lead.path, lead.symbol))
+        if notes:
+            record["competition"] = notes
         previous = records.get(record["key"])
         if not previous or record["score"] > previous["score"]:
             records[record["key"]] = record
     return list(records.values()), ""
 
 
-def scan_repos(root, db, github, limit, model, token_limit, *, collect_repo=None, progress=False):
+def scan_repos(root, db, github, limit, model, token_limit, *, collect_repo=None, progress=False, same_as=None):
     # Rotate through the full repository list, independently of the bug evaluator's flags.
     repos = read_repos(root / "repos.md")
     seen = {r[0].lower(): r[1] for r in db.execute("SELECT repo,max(scan) FROM visits GROUP BY repo")}
     repos.sort(key=lambda name: seen.get(name.lower(), 0))
+    if same_as is not None:
+        allowed = {name.casefold() for name in repos}
+        repos = [row[0] for row in db.execute("SELECT repo FROM visits WHERE scan=? ORDER BY rowid", (same_as,))]
+        if len(repos) != limit or any(repo.casefold() not in allowed for repo in repos):
+            raise ValueError("Previous visit count or current repository queue does not match")
     records, warnings, visited = [], [], []
     for repo in repos[:limit]:
         try:
-            rows, reason = (collect_repo or collect)(repo, github)
+            if collect_repo:
+                rows, reason = collect_repo(repo, github)
+            else:
+                rows, reason = collect(repo, github, cache_dir=shortlist.database(root).parent / "indexes")
         except GitHubUnavailable:
             warnings.append("GitHub access or rate limit stopped this scan")
             break
@@ -162,9 +181,12 @@ def configure(commands):
     cmd.add_argument("--max-tokens", type=positive_int, default=20000, help="Stop between calls at this token count")
     cmd.add_argument("--json", action="store_true", help="Print the full scan as JSON")
     cmd.add_argument("--progress", action="store_true", help="Report live repository counts on stderr")
+    cmd.add_argument("--same-as", type=positive_int, metavar="ID", help="Scan the same queue members with fresh evidence")
 
 
 def run(root, args):
+    if args.same_as and not args.scan:
+        raise ValueError("--same-as requires --scan with the original visit count")
     if args.model and (not args.scan or not re.fullmatch(r"[\w][\w.-]{0,99}", args.model)):
         raise ValueError("Supply a valid --model only with --scan")
     scan = args.show
@@ -173,7 +195,8 @@ def run(root, args):
         with exclusive_update(path), closing(shortlist.open_store(root)) as db:
             if args.scan:
                 github = GitHubEvidence(github_client(require_auth=True))
-                scan = scan_repos(root, db, github, args.scan, args.model, args.max_tokens, progress=args.progress)
+                scan = scan_repos(root, db, github, args.scan, args.model, args.max_tokens,
+                                  progress=args.progress, same_as=args.same_as)
             else:
                 scan = args.resume
             model = shortlist.snapshot(db, scan)["model"]

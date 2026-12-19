@@ -49,7 +49,7 @@ def github(issues=()):
                                 assignees=dict(totalCount=0)) for i in issues]),
         pullRequests=dict(nodes=[]))
     client.issue.side_effect = lambda repo, n: next(i for i in issues if i["number"] == n)
-    client.client.get.return_value = dict(files=[])
+    client.client.get.return_value = dict(files=[], items=[], total_count=0, incomplete_results=False)
     return client
 
 
@@ -495,8 +495,8 @@ class ShortlistTests(unittest.TestCase):
         client = provider()
         factory = tree({"easing.ts": "function easing(x) {"})
         collect = opportunities.collect
-        def collect_fixture(repo, api):
-            return collect(repo, api, source_factory=factory)
+        def collect_fixture(repo, api, **kwargs):
+            return collect(repo, api, source_factory=factory, **kwargs)
         with patch.object(opportunities, "github_client"), patch.object(opportunities, "GitHubEvidence", return_value=gh), \
                 patch.object(opportunities.shutil, "which", return_value="codex"), \
                 patch.object(opportunities, "Codex", return_value=client) as codex, \

@@ -178,6 +178,8 @@ class Codex:
 
 
 class BareSource:
+    blob_filter = "blob:none"
+
     def __init__(self, directory, repository):
         self.directory = Path(directory) / "repo.git"
         self.env = {
@@ -193,7 +195,7 @@ class BareSource:
         template.mkdir()
         self.git(
             "clone", "--bare", "--depth=1", "--single-branch", "--no-tags",
-            "--filter=blob:none", f"--template={template}", "--",
+            f"--filter={self.blob_filter}", f"--template={template}", "--",
             f"https://github.com/{repository}.git", str(self.directory),
         )
         self.commit = self.git("-C", str(self.directory), "rev-parse", "HEAD").decode().strip()

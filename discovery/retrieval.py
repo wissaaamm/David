@@ -1,0 +1,281 @@
+"""Bounded lexical retrieval over a pinned, bare Git tree. Never import upstream code."""
+
+from collections import defaultdict
+from dataclasses import dataclass
+import hashlib
+import json
+from pathlib import PurePosixPath
+import re
+import subprocess
+
+from discovery import leads
+from evaluate.inspection import BareSource
+
+MAX_FILES = 2400
+MAX_BYTES = 16 * 1024 * 1024
+MAX_BLOB = 600_000
+MAX_LINES = 400_000
+FRAME = re.compile(r'([\w./-]+\.\w+)(?::|#L|["\x27],\s*line\s+|\()(\d{1,7})\b')
+CALL = re.compile(r"\b([A-Za-z_]\w{2,})\s*\(")
+LITERAL = re.compile(r"""["\x27\x60]([^"\x27\x60\n]{14,160})["\x27\x60]""")
+GENERATED = re.compile(r"generated (?:file|by)|do not edit", re.I)
+COMMENT = re.compile(r"^\s*(?://|#|/\*|\*)")
+
+
+class DiscoverySource(BareSource):
+    # Fetch small blobs once instead of spawning a network request for each source file.
+    blob_filter = f"blob:limit={MAX_BLOB + 1}"
+
+    def batch(self, flag, ids):
+        command = ["git", "--no-lazy-fetch", "-C", str(self.directory), "cat-file", flag]
+        result = subprocess.run(command, env=self.env, input=("\n".join(ids) + "\n").encode("ascii"),
+                                capture_output=True, timeout=120)
+        if result.returncode:
+            raise OSError("Unable to read the pinned Git objects")
+        return result.stdout
+
+    def blobs(self, paths):
+        ids = [self.files[p] for p in paths]
+        if not ids:
+            return
+        if not all(re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", oid) for oid in ids):
+            raise ValueError("Invalid Git object ID")
+        sizes = self.batch("--batch-check", ids).splitlines()
+        selected = []
+        remaining = MAX_BYTES
+        for path, oid, header in zip(paths, ids, sizes, strict=True):
+            fields = header.split()
+            if len(fields) != 3 or fields[:2] != [oid.encode(), b"blob"]:
+                continue
+            size = int(fields[2])
+            if 0 < size <= min(remaining, MAX_BLOB):
+                remaining -= size
+                selected.append((path, oid, size))
+        if not selected:
+            return
+        data = self.batch("--batch", [oid for _, oid, _ in selected])
+        offset = 0
+        for path, oid, size in selected:
+            header = f"{oid} blob {size}\n".encode()
+            if not data.startswith(header, offset):
+                raise ValueError("Unexpected Git object header")
+            start = offset + len(header)
+            offset = start + size + 1
+            if data[offset-1:offset] != b"\n":
+                raise ValueError("Incomplete Git object")
+            yield path, data[start:offset-1]
+
+
+def read_files(source, paths):
+    if isinstance(source, DiscoverySource):
+        yield from source.blobs(paths)
+        return
+    # The excerpt interface also supports offline fixtures and other read-only sources.
+    for path in paths:
+        lines = []
+        for start in range(1, MAX_LINES, 120):
+            chunk = source.excerpt(path, start, start + 119).get("lines", [])
+            lines.extend(chunk)
+            if len(chunk) < 120:
+                break
+        yield path, "\n".join(lines).encode()
+
+
+def definitions(path, lines):
+    """Use declaration and block boundaries, never an arbitrary first-N-line cutoff."""
+    starts = [(i, name) for i, line in enumerate(lines)
+              if not COMMENT.match(line) and (name := leads.declaration(line, path))]
+    out = []
+    for index, (start, name) in enumerate(starts):
+        end = starts[index+1][0] if index+1 < len(starts) else len(lines)
+        indent = len(lines[start]) - len(lines[start].lstrip())
+        if path.endswith(".py"):
+            for i in range(start+1, end):
+                line = lines[i]
+                if line.strip() and len(line)-len(line.lstrip()) <= indent and not line.strip().startswith(")"):
+                    end = i
+                    break
+        else:
+            depth = 0
+            for i in range(start, end):
+                code = re.sub(r'"(?:\\.|[^"\\])*"|//.*', "", lines[i])
+                depth += code.count("{") - code.count("}")
+                if depth <= 0 and "}" in code:
+                    end = i+1
+                    break
+        out.append([start, end, name])
+    return out
+
+
+def symbols(files, repo, commit, cache):
+    # One replaceable metadata file per repository. No serialized executable objects or source bodies.
+    key = hashlib.sha256(json.dumps([1, commit, sorted(files)]).encode()).hexdigest()
+    if cache is not None:
+        path = cache / (hashlib.sha256(repo.casefold().encode()).hexdigest() + ".json")
+        try:
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            defs = saved["definitions"]
+            if (saved["key"] == key and defs.keys() == files.keys() and
+                    all(isinstance(name, str) and type(a) is int and type(b) is int and 0 <= a < b <= len(files[p])
+                        for p, items in defs.items() for a, b, name in items)):
+                return defs, True
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            pass
+    defs = {p: definitions(p, lines) for p, lines in files.items()}
+    if cache is not None:
+        try:
+            cache.mkdir(parents=True, exist_ok=True)
+            temp = path.with_suffix(".tmp")
+            temp.write_text(json.dumps(dict(key=key, definitions=defs)), encoding="utf-8")
+            temp.replace(path)
+        except OSError:
+            pass  # The in-memory index remains usable on a read-only workspace.
+    return defs, False
+
+
+def build(source, repo, issues, changed, cache=None):
+    paths, tests = leads.source_paths(source, issues, changed, limit=None)
+    # Prioritize issue-related files, then interleave implementation and test paths.
+    wanted = paths[:leads.MAX_FILES]
+    rest = paths[leads.MAX_FILES:]
+    for i in range(0, min(MAX_FILES, max(len(rest), len(tests)*3)), 3):
+        wanted.extend(rest[i:i+3])
+        wanted.extend(tests[i//3:i//3+1])
+    wanted = [p for p in wanted if BareSource.safe_path(p)][:MAX_FILES]
+    files, checks = {}, {}
+    budget, left = MAX_BYTES, MAX_LINES
+    for path, data in read_files(source, wanted):
+        if not data or len(data) > min(MAX_BLOB, budget) or b"\0" in data:
+            continue
+        lines = [line[:300] for line in data.decode("utf-8", "replace").split("\n")]
+        if len(lines) > left or GENERATED.search("\n".join(lines[:6])):
+            continue
+        left -= len(lines)
+        budget -= len(data)
+        (checks if leads.is_test(path) else files)[path] = lines
+    defs, cached = symbols(files, repo, source.commit, cache)
+    sample = {p: files[p][:leads.MAX_LINES] for p in paths[:leads.MAX_FILES] if p in files}
+    # Independent leads retain the original filename pairing even when a test body
+    # was outside the read budget. Issue matching can also use direct calls.
+    return Index(files, checks, defs, cached), sample, [p for p in tests if BareSource.safe_path(p)]
+
+
+@dataclass
+class Match:
+    path: str
+    line: int
+    symbol: str
+    confidence: str
+    reason: str
+    excerpt: str
+    test: str
+    callers: list
+    callees: list
+
+
+def excerpt(lines, start, end, focus):
+    """Keep the declaration and the relevant part of the body within the card budget."""
+    if focus > start + 4:
+        nearby = "\n".join(lines[focus-1:min(end, focus+5)])
+        return lines[start][:180] + "\n…\n" + nearby[:720]
+    return "\n".join(lines[start:min(end, start+16)])[:900]
+
+
+class Index:
+    def __init__(self, files, tests, defs, cached):
+        self.files, self.tests, self.defs, self.cached = files, tests, defs, cached
+        self.by_name = defaultdict(list)
+        for path, items in defs.items():
+            for start, end, name in items:
+                self.by_name[name].append((path, start, end))
+
+    def match(self, issue):
+        title = issue["title"]
+        text = title + "\n" + issue["body"][:24000]
+        normalized = text.replace("\\", "/")
+        frames = [(p, int(n)-1) for p, n in FRAME.findall(normalized)]
+        refs = set(CALL.findall(text)) | set(re.findall(r"\x60(?:[\w.]+[.:])?(\w{3,})\x60", text))
+        identifiers = set(re.findall(r"\b[A-Za-z_]\w{2,}\b", text))
+        title_words = leads.words(title)
+        hints = leads.terms(title)
+        matches = []
+        for path, items in self.defs.items():
+            lines = self.files[path]
+            explicit = path in normalized and re.search(r"(?<![\w.-])"+re.escape(path)+r"(?![\w.-])", normalized)
+            component = hints & leads.terms(str(PurePosixPath(path).with_suffix("")))
+            trace = [n for p, n in frames if p == path or p.endswith("/"+path) or
+                     ("/" not in p and path.endswith("/"+p))]
+            for start, end, name in items:
+                focus = next((n for n in trace if start <= n < end), None)
+                if focus is not None:
+                    score, reason = 100, "Stack frame"
+                else:
+                    focus = self.error_line(lines, start, end, text)
+                    if focus is not None:
+                        score, reason = 85, "Matching string literal"
+                    elif name.lower() in leads.GENERIC and not (name in refs and (explicit or component)):
+                        continue
+                    elif name in refs:
+                        score, reason = 75, "Explicit symbol"
+                    elif name.lower() in title_words and (name in identifiers or component):
+                        score, reason = 60, "Named in title"
+                    elif len(name) >= 6 and name in identifiers and (component or explicit or
+                            "_" in name or any(c.isupper() for c in name[1:])):
+                        score, reason = 55, "Identifier in report"
+                    elif len(leads.terms(name) & hints) >= 2 and (explicit or component):
+                        score, reason = 45, "Component and identifier terms"
+                    else:
+                        continue
+                score += 10 * bool(explicit) + min(3, len(component)) + 3 * (name in refs)
+                matches.append((score, path, start, end, name, focus, reason))
+        if not matches:
+            return None
+        matches.sort(key=lambda item: -item[0])
+        score, path, start, end, name, focus, reason = matches[0]
+        if len(matches) > 1 and matches[1][0] == score:
+            return None
+        callers, callees, test = self.related(path, name, start, end)
+        return Match(path, start+1, name, "high" if score >= 75 else "medium", reason,
+                     excerpt(self.files[path], start, end, focus or start), test, callers, callees)
+
+    @staticmethod
+    def error_line(lines, start, end, text):
+        for i in range(start, end):
+            line = lines[i]
+            if COMMENT.match(line):
+                continue
+            for literal in LITERAL.findall(line):
+                if len(leads.words(literal)) >= 2 and literal in text:
+                    return i
+
+    def related(self, path, name, start, end):
+        src = PurePosixPath(path)
+        def compatible(p):
+            other = PurePosixPath(p)
+            return (leads.EXTENSIONS[other.suffix] == leads.EXTENSIONS[src.suffix] and
+                    (src.suffix != ".go" or src.parent == other.parent))
+
+        calls = set(CALL.findall("\n".join(self.files[path][start:end]))) - {name}
+        callees = []
+        for call in sorted(calls):
+            targets = [(p, i) for p, i, _ in self.by_name.get(call, []) if compatible(p)]
+            if len(targets) == 1:
+                p, i = targets[0]
+                callees.append(f"{call} {p}:{i+1}")
+        pattern = re.compile(r"\b"+re.escape(name)+r"\s*\(")
+        callers = []
+        if len([p for p, _, _ in self.by_name[name] if compatible(p)]) == 1:
+            for p, items in self.defs.items():
+                if not compatible(p):
+                    continue
+                for a, b, caller in items:
+                    if caller != name and any(pattern.search(line) for line in self.files[p][a:b]):
+                        callers.append(f"{caller} {p}:{a+1}")
+                        if len(callers) == 2:
+                            break
+                if len(callers) == 2:
+                    break
+        direct = [p for p, lines in self.tests.items() if compatible(p)
+                  and any(pattern.search(line) for line in lines if not COMMENT.match(line))]
+        test = leads.test_for(path, direct) or (direct[0] if len(direct) == 1 else "")
+        return callers, callees[:2], test or leads.test_for(path, self.tests)
