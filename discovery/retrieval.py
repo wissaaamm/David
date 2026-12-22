@@ -95,8 +95,16 @@ def read_files(source, paths):
 
 def definitions(path, lines):
     """Use declaration and block boundaries, never an arbitrary first-N-line cutoff."""
-    starts = [(i, name) for i, line in enumerate(lines)
-              if not COMMENT.match(line) and (name := leads.declaration(line, path))]
+    cpp = leads.EXTENSIONS.get(PurePosixPath(path).suffix) == "C/C++"
+    starts = []
+    for i, line in enumerate(lines):
+        if COMMENT.match(line):
+            continue
+        # C and C++ commonly put the opening brace on the following line.
+        if cpp and "(" in line and i+1 < len(lines) and lines[i+1].strip() == "{":
+            line = re.sub(r"\s+(?:override|final|noexcept)\s*$", "", line) + " {"
+        if name := leads.declaration(line, path):
+            starts.append((i, name))
     out = []
     for index, (start, name) in enumerate(starts):
         end = starts[index+1][0] if index+1 < len(starts) else len(lines)
@@ -121,7 +129,7 @@ def definitions(path, lines):
 
 def symbols(files, repo, commit, cache):
     # One replaceable metadata file per repository. No serialized executable objects or source bodies.
-    key = hashlib.sha256(json.dumps([2, commit, sorted(files)]).encode()).hexdigest()
+    key = hashlib.sha256(json.dumps([3, commit, sorted(files)]).encode()).hexdigest()
     if cache is not None:
         path = cache / (hashlib.sha256(repo.casefold().encode()).hexdigest() + ".json")
         try:
@@ -271,6 +279,7 @@ class Index:
         refs = set(CALL.findall(text)) | set(re.findall(r"\x60(?:[\w.]+[.:])?(\w{3,})\x60", text))
         identifiers = set(re.findall(r"\b[A-Za-z_]\w{2,}\b", text))
         title_words = leads.words(title)
+        title_calls = set(CALL.findall(title))
         hints = leads.terms(title)
         matches = []
         for path, items in self.defs.items():
@@ -301,6 +310,10 @@ class Index:
                     else:
                         continue
                 score += 10 * bool(explicit) + min(3, len(component)) + 3 * (name in refs)
+                # Reproductions often call several APIs. Prefer the one explicitly
+                # invoked in the title, never overriding a stack frame.
+                if name in refs and name in title_calls:
+                    score += 4
                 matches.append((score, path, start, end, name, focus, reason))
         if not matches:
             return None

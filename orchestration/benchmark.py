@@ -95,6 +95,8 @@ def investigate(root, github, row, model, *, evaluated=False, assess=None):
         options = {"hint": row["source_hint"]} if "source_hint" in row else {}
         if row.get("automatic_scan"):
             options["automatic"] = True
+        if row.get("explore_scan"):
+            options["explore"] = True
         records, reason = opportunities.collect(row["repo"], github, source_factory=open_source, **options,
                                                cache_dir=shortlist.database(root).parent / "indexes")
         fresh = next((r for r in records if r["key"] == row["key"]), None)
@@ -105,6 +107,8 @@ def investigate(root, github, row, model, *, evaluated=False, assess=None):
             return fresh, evidence(dict(fresh, assessment=row["assessment"]), sources[0], github)
         if not fresh or shortlist.fingerprint(fresh, model) != shortlist.fingerprint(row, model):
             raise ValueError(reason or "Lead, commit or competing work changed. Refresh discovery")
+        if hypothesis := row["assessment"].get("hypothesis"):
+            opportunities.check_hypothesis(row, hypothesis, github)
         context = evidence(row, sources[0], github)
         if assess:
             return context, assess(sources[0], context)

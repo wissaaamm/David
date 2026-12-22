@@ -71,7 +71,7 @@ def manuals(source, index):
     return docs
 
 
-def attached(path, lines, start, end):
+def attached(path, lines, start, end, *, exploratory=False):
     first = start
     while first > max(start-10, 0) and retrieval.COMMENT.match(lines[first-1]):
         first -= 1
@@ -85,7 +85,8 @@ def attached(path, lines, start, end):
                 first = i
                 text = " ".join(s.strip() for s in lines[i:min(i+10, end)])[3:].split(doc[:3])[0]
             break
-    if CLAIM.search(text[:360]) and not leads.SECURITY_ISSUE.search(text):
+    useful = CLAIM.search(text[:360]) or exploratory and len(leads.words(text[:360])) >= 3
+    if useful and not leads.SECURITY_ISSUE.search(text):
         return dict(path=path, line=first+1, text=text[:360])
 
 
@@ -221,6 +222,7 @@ def compare(source, repo, index, changed, calls, found):
                        changed=path in changed, **info)))
     found.extend(sorted(additions, key=lambda x: (not x.match.get("prediction"), x.path not in changed,
                                                   x.path, x.line))[:3])
+    return docs
 
 
 def test_context(path, lines, name):

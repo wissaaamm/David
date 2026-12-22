@@ -113,7 +113,26 @@ def source_finding(source, hint):
                       excerpt="\n".join(lines[max(0, line-5):line+4])[:700])
 
 
-def collect(repo, github, *, source_factory=retrieval.DiscoverySource, cache_dir=None, hint=None, automatic=False):
+def check_hypothesis(row, hypothesis, github):
+    """Recheck the predicted behavior, which was unknown at module selection time."""
+    repo = row["repo"]
+    meta = github.repository(repo, QUERY)
+    item = leads.Lead(repo, row["commit"], "correctness", hypothesis["title"], row["path"],
+                      row["line"], row["symbol"], evidence=hypothesis["counterexample"],
+                      check=hypothesis["expected"], match=row["match"])
+    for issue in meta["issues"]["nodes"]:
+        other = leads.Lead(repo, row["commit"], "bug", issue["title"], evidence=issue.get("body") or "")
+        explicit = re.search(r"\b" + re.escape(item.symbol) + r"\b", other.title)
+        if (similar(item, other) or item.title.casefold() == other.title.casefold()
+                or explicit and leads.terms(item.title) & leads.terms(other.title) - leads.terms(item.symbol)):
+            raise ValueError(f"Potential duplicate of issue #{issue['number']}")
+    competition.assess(repo, github, [item], {}, meta["pullRequests"]["nodes"])
+    if item.hold:
+        raise ValueError(item.hold)
+
+
+def collect(repo, github, *, source_factory=retrieval.DiscoverySource, cache_dir=None, hint=None,
+            automatic=False, explore=False):
     if not REPO_LINK.fullmatch("https://github.com/" + repo) or repo.split("/")[-1] in (".", "..", ""):
         raise ValueError("Invalid repository name")
     meta = github.repository(repo, QUERY)
@@ -135,7 +154,15 @@ def collect(repo, github, *, source_factory=retrieval.DiscoverySource, cache_dir
         # Spend the six discussion reads on available reports first. Retain the
         # full list for duplicate checks, and recheck all links before eligibility.
         candidates.sort(key=lambda pair: bool(pair[1].get("closedByPullRequestsReferences", {}).get("totalCount")))
-    for kind, item in candidates[:6]:
+    # If the primary reports are tied up, use the remaining discussion allowance
+    # on independent reports, without dropping linked fixes from duplicate checks.
+    queue = candidates[:6]
+    if explore and automatic:
+        queue += [(kind, item) for kind, item in candidates[6:]
+                  if not item["assignees"]["totalCount"]
+                  and not item.get("closedByPullRequestsReferences", {}).get("totalCount")
+                  and leads.failure_signals(item["title"], item.get("body") or "") == 2][:3]
+    for kind, item in queue:
         issue = github.issue(repo, item["number"])
         if issue:
             issues.append((kind, issue))
@@ -156,14 +183,19 @@ def collect(repo, github, *, source_factory=retrieval.DiscoverySource, cache_dir
             found.append(focused)
 
         if automatic:
-            from discovery import contracts, reachability
+            from discovery import contracts, exploration, reachability
             from discovery.test_signals import gaps
             from discovery.signals import boundaries, caller_evidence, offline_test, test_calls
             found = [f for f in found if f.kind in ("bug", "correctness")]
             calls = test_calls(index)
             found.extend(gaps(repo, source.commit, index, changed))
             found.extend(boundaries(repo, source.commit, index, changed, calls))
-            contracts.compare(source, repo, index, changed, calls, found)
+            by_number = {issue["number"]: issue for _, issue in issues}
+            found = [exploration.reported(repo, source.commit, by_number[f.number], index, f)
+                     if f.number else f for f in found]
+            docs = contracts.compare(source, repo, index, changed, calls, found)
+            if explore and hint is None:
+                found.extend(exploration.scopes(repo, source.commit, index, changed, found, docs))
             for lead in found:
                 if not lead.hold and lead.path:
                     lead.hold = offline_test(lead, source, index, tests, calls)
@@ -181,6 +213,8 @@ def collect(repo, github, *, source_factory=retrieval.DiscoverySource, cache_dir
         record = lead.record()
         if automatic:
             record["automatic_scan"] = True
+            if explore:
+                record["explore_scan"] = True
             if record["status"] == "ELIGIBLE" and (sites := caller_evidence(index, lead)):
                 record["possible_callers"] = sites
                 if reason := reachability.exclusion(record, sites):
