@@ -87,7 +87,10 @@ test('offline dashboard settings present only supported engineering controls', (
   }[s]||{});
   for (const name of ['max_attempts','max_calls','max_tokens','max_repos']) elements[name]={value:1};
   ui('settings()', {universal:true,defaults:{target_patches:1},codex:{models:[]}});
-  assert.match(modal.innerHTML,/offline Python runner/);
+  assert.match(modal.innerHTML,/All six languages/);
+  for (const key of ['cpp','go','java','node','python','rust']) {
+    assert.ok(modal.innerHTML.includes('value="'+key+'"'),key);
+  }
   assert.doesNotMatch(modal.innerHTML,/Antigravity|PostgreSQL|Repair failed/);
   assert.match(modal.innerHTML,/Save settings/);
 });
@@ -97,6 +100,28 @@ test('manual plan deferrals stay visible after the activity window rolls over', 
     runs:[{screened_repos:[],deferred_repos:['org/project']}],queue:{issues:[]}
   });
   assert.match(html,/org\/project/);
-  assert.match(html,/Manual verification plan required/);
+  assert.match(html,/Deferred during screening/);
+  assert.doesNotMatch(html,/Outside the selected runtimes/);
   assert.doesNotMatch(html,/No issue evaluations/);
+});
+
+test('an exhausted manual-only queue offers recovery and recognizes a newly added project', () => {
+  const batch={id:9, status:'EXHAUSTED', screened:0, deferred_repos:['org/go']};
+  const data={universal:true, runs:[batch], jobs:[], queue:{ready:0,repos:[{name:'org/Go'}]}};
+  assert.match(ui('recovery(state.runs[0])',data), /Find compatible repositories/);
+  data.queue.repos.push({name:'org/python'});
+  assert.match(ui('recovery(state.runs[0])',data), /1 new repository/);
+  data.queue.ready=1;
+  assert.match(ui('recovery(state.runs[0])',data),/1 issue is ready for investigation/);
+});
+
+test('independent findings have escaped source labels and no invented issue links', () => {
+  const job={repo:'org/tool',issue:null,source:'src/file.go:<img>',status:'REJECTED',attempts:0};
+  const run={findings:[{repo:job.repo,number:0,title:'<svg>',status:'HELD',reason:'<img>'}]};
+  const html=ui('jobs(state.jobs,state.run)+screeningResults(state.run)',{
+    jobs:[job],run,queue:{issues:[]}
+  });
+  assert.doesNotMatch(html,/<img|<svg>|issues\//);
+  assert.match(html,/file.go:&lt;img/);
+  assert.match(html,/&lt;svg/);
 });

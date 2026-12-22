@@ -41,6 +41,28 @@ class PipelineTests(unittest.TestCase):
         with closing(evaluation.open_state(self.evaluations)) as db, db:
             evaluation.store_evaluation(db, repo, complete, "", [dict(READY, **fields)])
 
+    def test_older_artifact_does_not_make_a_later_eligibility_block_retryable(self):
+        self.add()
+        with state(self.path) as db:
+            job = db.execute("INSERT INTO jobs(repo,issue,sha,status,directory) VALUES (?,?,?,'BLOCKED','old')",
+                             ('org/app', READY['issue_number'], SHA)).lastrowid
+            for run, directory in [(1, 'old'), (2, None)]:
+                db.execute("INSERT INTO runs(id,config) VALUES (?, '{}')", (run,))
+                db.execute("INSERT INTO run_jobs(run,job,status,directory) VALUES (?,?,'BLOCKED',?)",
+                           (run, job, directory))
+                rows = david.queue(self.evaluations, db, retry_preflight=True)
+                self.assertEqual(len(rows), int(run == 1))
+            self.assertEqual(len(david.queue(self.evaluations, db, retry_blocked=True)), 1)
+
+    def test_offline_screening_before_model_calls(self):
+        project = dict(primaryLanguage={"name": "Go"}, licenseInfo={"spdxId": "MIT"},
+                       diskUsage=300, goMod={"text": "module x\nrequire example.org/y v1.1.0"})
+        self.assertIn("vendored", david.offline_exclusion(project))
+        self.assertFalse(david.offline_exclusion(dict(project, vendorModules={"__typename": "Blob"})))
+        self.assertFalse(david.offline_exclusion(dict(project, goMod={"text": "module x"})))
+        self.assertIn("size", david.offline_exclusion(dict(project, diskUsage=110000)))
+        self.assertIn("License", david.offline_exclusion(dict(project, licenseInfo=None)))
+
     def invoke(self, *args, code=0):
         output = StringIO()
         with redirect_stdout(output), redirect_stderr(output):

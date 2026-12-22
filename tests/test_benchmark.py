@@ -146,12 +146,16 @@ class OfflineFlow(unittest.TestCase):
                 entry.size = len(data)
                 archive.addfile(entry, io.BytesIO(data))
 
-    def drive(self, signature):
+    def drive(self, signature, control=None):
         def invoke(directory, timeout):
             with tempfile.TemporaryDirectory(dir=self.root) as work:
                 return offline_check.run(directory, Path(work))
 
         def request(phase, prompt, context, schema):
+            if phase == "probe":
+                return dict(content="from counter import increment\ndef test_one():\n    assert increment(1) == 2",
+                            signature=signature,
+                            control="from counter import increment\ndef test_control():\n    " + control)
             if phase == "regression":
                 return dict(content="from counter import increment\ndef test_one():\n    assert increment(1) == 2",
                             signature=signature)
@@ -172,7 +176,9 @@ class OfflineFlow(unittest.TestCase):
                 patch.object(runner, "inspect_tree", return_value=(None, self.files.__getitem__)), \
                 patch.object(offline, "snapshot", side_effect=lambda *_: nullcontext(offline.Snapshot(self.root))), \
                 patch.object(offline, "invoke", side_effect=invoke), patch.object(review, "review", side_effect=approve):
-            offline_engineer.run(self.root, lead(), dict(test_path="tests/test_counter.py"), {}, request, None, job, "test")
+            diagnosis = dict(decision="PROBE") if control is not None else {}
+            offline_engineer.run(self.root, lead(), dict(test_path="tests/test_counter.py"),
+                                 diagnosis, request, Mock(), job, "test")
         return job
 
     def test_expected_failure_then_fix_and_independent_replay(self):
@@ -183,6 +189,20 @@ class OfflineFlow(unittest.TestCase):
         (directory / "changes.patch").write_bytes(b"changed")
         with self.assertRaises(ValueError):
             review._evidence(directory)
+
+    def test_control_passes_and_only_the_regression_is_in_the_patch(self):
+        job = self.drive("assert 1 == 2", "assert isinstance(increment(0), int)")
+        self.assertEqual(job["status"], "APPROVED")
+        directory = self.root / job["directory"]
+        self.assertEqual(json.loads((directory / "control.json").read_text())["returncode"], 0)
+        self.assertNotIn("test_control", (directory / "changes.patch").read_text())
+
+    def test_failed_control_or_unexpected_failure_prevents_edit(self):
+        for signature, control in [("assert 1 == 2", "assert increment(0) == 1"),
+                                   ("assert 3 == 4", "assert isinstance(increment(0), int)")]:
+            job = self.drive(signature, control)
+            self.assertEqual(job["status"], "DEFER")
+            self.assertNotIn("reproduced", job)
 
     def test_wrong_failure_never_requests_a_fix(self):
         job = self.drive("assert 3 == 7")

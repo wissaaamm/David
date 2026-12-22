@@ -223,7 +223,7 @@ class EvidenceTests(unittest.TestCase):
                 self.assertEqual(len(rows), 1)
                 self.assertEqual(rows[0]["language"], language)
                 self.assertEqual(rows[0]["status"], "ELIGIBLE")
-                self.assertEqual(rows[0]["automatic"], language in ("Python", "PHP"))
+                self.assertEqual(rows[0]["automatic"], language != "PHP")
 
     def test_source_evidence_and_weak_marker(self):
         files = {"parser.py": "def decode(x):\n    # TODO optimize this\n    if x == 1 or x == 1: return x",
@@ -580,3 +580,17 @@ class ShortlistTests(unittest.TestCase):
             self.assertEqual(david.main(["opportunities", "--json"], root=self.root), 0)
             gh.assert_not_called()
         self.assertEqual(len(json.loads(out.getvalue())["leads"]), 12)
+
+
+class PinnedSourceTests(unittest.TestCase):
+    def test_source_location_and_symbol_come_from_the_pinned_tree(self):
+        source = Mock(commit=SHA, files={"parse.go": "id"})
+        source.blobs.return_value = [("parse.go", b"func Parse() {\nreturn\n}")]
+        hint = dict(repo=REPO, commit=SHA, path="parse.go", line=2, title="Parser returns too early",
+                    evidence="Valid item skipped", check="Check the last item")
+        result = opportunities.source_finding(source, hint)
+        self.assertEqual(result.symbol, "Parse")
+        self.assertIn("return", result.excerpt)
+        for change in (dict(commit="f"*40), dict(status="ELIGIBLE"), dict(line=4), dict(path="other.go")):
+            with self.assertRaises(ValueError):
+                opportunities.source_finding(source, dict(hint, **change))

@@ -221,7 +221,7 @@ def card(row, index):
         result["match"] = {k: v for k, v in row["match"].items() if v}
     prior = prior_work(row)
     if prior:
-        result["prior_work"] = [dict(number=n["number"], decision=n["decision"])
+        result["prior_work"] = [{key: n[key] for key in ("number", "decision", "title") if key in n}
                                 for n in prior[:4]]
     return result
 

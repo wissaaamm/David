@@ -92,7 +92,7 @@ function settings() {
       <button type="button" data-step="1" aria-label="Increase target">+</button></div></section>
       ${panel('models','Models',`
         <div class="model"><span>Evaluation</span>${codex('evaluation_model','Evaluation model',c.evaluation_model)}<small>Codex</small></div>
-        ${state.universal?'<p>Engineering uses the evaluation model and the offline Python runner.</p>':`<div class="model"><span>Engineering</span>${select('provider','Engineering provider',[['agy','Antigravity'],['copilot','GitHub Copilot']],c.provider)}
+        ${state.universal?`<label>Offline runner${select('runtime','Offline runner',[['auto','All six languages'],['cpp','C / C++'],['go','Go'],['java','Java'],['node','Node.js / TypeScript'],['python','Python'],['rust','Rust']],c.runtime)}</label>`:`<div class="model"><span>Engineering</span>${select('provider','Engineering provider',[['agy','Antigravity'],['copilot','GitHub Copilot']],c.provider)}
         <button type="button" id="reload">${icon('refresh')} Refresh</button></div>
         <div class="model"><span>Model</span><div id="engine"></div><div id="effort"></div></div>
         <small id="catalogStatus" role="status"></small>`}
@@ -100,6 +100,7 @@ function settings() {
         ${select('review_effort','Review reasoning',efforts,c.review_effort)}</div>`)}
       ${panel('automation','Automation',toggle('discover_repos','Discover new repositories',c.discover_repos)+
         toggle('discover_contributors','Expand the contributor list',c.discover_contributors)+
+        (state.universal?toggle('fresh_repos','Only use unseen repositories',c.fresh_repos):'')+
         (state.universal?'':toggle('repair','Repair failed patches',c.repairs>0)))}
       <details id="advanced" ><summary>${icon('settings')}Advanced settings ${icon('down')}</summary>
         <div class="fields">${Object.entries(limits).map(([k,[t]])=>numeric(k,t,c[k])).join('')}
@@ -126,6 +127,8 @@ function settings() {
     budget();
   };
   f.onchange = ({target}) => {
+    if (target.name==='fresh_repos' && target.checked) fields.discover_repos.checked=true;
+    if (target.name==='discover_repos' && !target.checked && fields.fresh_repos) fields.fresh_repos.checked=false;
     if (target.name==='provider') loadCatalog(target.value, '', null);
     if (['evaluation_model','review_model'].includes(target.name)) {
       const field = fields[target.name+'_custom'];
@@ -167,8 +170,11 @@ function config() {
   for (const k of ['target_patches',...Object.keys(limits),...Object.keys(rules)]) c[k]=Number(f[k].value);
   for (const k of ['provider','model','review_effort','runtime','deps']) if(f[k]) c[k]=f[k].value;
   for (const k of ['evaluation_model','review_model']) c[k]=(f[k].value==='custom'?f[k+'_custom'].value.trim():f[k].value)||null;
-  for (const k of ['discover_repos','discover_contributors','postgres','no_cache','retry_blocked']) if(f[k]) c[k]=f[k].checked;
-  if(state.universal) return c;
+  for (const k of ['discover_repos','discover_contributors','fresh_repos','postgres','no_cache','retry_blocked']) if(f[k]) c[k]=f[k].checked;
+  if(state.universal) {
+    if(c.fresh_repos) c.discover_repos=true;
+    return c;
+  }
   c.effort=f.effort?.value||null;
   c.repairs=f.repair.checked?Number(f.repairs.value):0;
   return c;
@@ -276,7 +282,7 @@ function opportunityPanel(scan) {
 }
 async function inspect(job,run) {
   const entry=state.jobs.find(j=>j.id===job && (j.run||0)===run);
-  modal(entry.repo+' #'+entry.issue,'<p>Loading patch…</p>');
+  modal(entry.repo+(entry.source?' · '+entry.source:' #'+entry.issue),'<p>Loading patch…</p>');
   const id=requestId;
   try {
     const artifact=await api('patch/'+job+'?run='+run);
@@ -307,20 +313,21 @@ function selectedBatch() {
   return state.runs.find(r=>r.id===id)||state.runs.find(r=>r.id===state.active)||state.runs[0];
 }
 function related(job,run,pulls) {
+  if(job.source) return [];
   return pulls.filter(p=>p.status!=='DRAFT' && p.repo.toLowerCase()===job.repo.toLowerCase()
     && p.issues.includes(job.issue) && Date.parse(p.created)>=run.started*1000);
 }
 function jobs(list,r) {
   if (!r && !list.length) return blank('No saved patches yet.');
-  return table(['Repository','Issue','Outcome','Attempts','Patch'],list.map(j=>{
+  return table(['Repository','Opportunity','Outcome','Attempts','Patch'],list.map(j=>{
     const issue=state.queue.issues.find(i=>i.repo===j.repo && i.number===j.issue);
     const links=r?related(j,r,historyData.pulls):[];
     const info=j.detail && j.status!=='APPROVED' && j.detail!==r?.reason?
       `<details class="reason"><summary>Details</summary><p>${e(j.detail)}</p></details>`:'';
-    return [repoLink(j.repo),external(j.repo+'/issues/'+j.issue,'#'+j.issue+(issue?' '+issue.title:'')),
+    return [repoLink(j.repo),j.source?e(j.source):external(j.repo+'/issues/'+j.issue,'#'+j.issue+(issue?' '+issue.title:'')),
       badge(j.status)+info+links.map(p=>external(p.repo+'/pull/'+p.number,'PR #'+p.number)).join(' '),
       fmt(j.attempts),j.directory && j.has_patch!==false?`<button class="link" data-job="${j.id}" data-run="${j.run||0}">Inspect ${icon('arrow')}</button>`:'—'];
-  }),'No issues attempted in this batch.');
+  }),'No opportunities attempted in this batch.');
 }
 function activity(r) {
   return `<div class="events">${r.events.map(item=>`<div><time>${clock(item.created)}</time>
@@ -334,9 +341,23 @@ function details(r) {
     (r.missing_usage||r.pending?'<p>Some usage is pending or unavailable.</p>':'')+
     `<details><summary>Configuration ${icon('down')}</summary><pre>${e(JSON.stringify(c,null,2))}</pre></details>`);
 }
+function deferredOnly(r) {
+  return state.universal && r?.status==='EXHAUSTED' && !r.screened && r.deferred_repos?.length &&
+    !state.jobs.some(j=>j.run===r.id);
+}
+function recovery(r) {
+  if (!deferredOnly(r) || state.active || r.id!==state.runs[0]?.id) return '';
+  const ready=state.queue.ready;
+  if (ready) return blank(fmt(ready)+(ready===1?' issue is':' issues are')+' ready for investigation in the next batch.');
+  const deferred=new Set(r.deferred_repos.map(name=>name.toLowerCase()));
+  const fresh=state.queue.repos.filter(repo=>!repo.processed && !deferred.has(repo.name.toLowerCase())).length;
+  if (fresh) return blank(fresh+' new '+(fresh===1?'repository is':'repositories are')+' queued for the next batch.');
+  return `<div class="empty"><p>Find projects for the selected offline environments.</p>
+    <button id="recover" class="link" ${busy()?'disabled':''}>Find compatible repositories ${icon('arrow')}</button></div>`;
+}
 function batchSummary(r,list) {
   const stages=['discovery','screening','engineering','testing','review'];
-  const translate=s=>({evaluation:'screening',screening_skipped:'screening',eligibility:'screening',preflight:'engineering'})[s]||s;
+  const translate=s=>({investigation:'engineering',followup:'engineering',evidence:'engineering',probe:'testing',evaluation:'screening',screening_skipped:'screening',eligibility:'screening',preflight:'engineering'})[s]||s;
   const visited=new Set(r.events.map(i=>translate(i.stage)));
   const phase=r.events.map(i=>translate(i.stage)).find(stage=>stages.includes(stage));
   const current=list.find(j=>j.status==='RUNNING');
@@ -345,7 +366,7 @@ function batchSummary(r,list) {
   const submitted=new Set(list.flatMap(j=>related(j,r,historyData.pulls)).map(p=>p.repo+'#'+p.number)).size;
   const metrics=[['Approved',fmt(r.approved)+' <em>/ '+fmt(r.config.target_patches)+'</em>'],
     ['Rejected',rejected],['Blocked',blocked],['<a href="#history" title="Non-draft PRs opened since this batch started that link to its issues">Submitted ↗</a>',historyData.updated?submitted:'—'],['Tokens',r.pending||r.missing_usage?(r.tokens?fmt(r.tokens)+'+':'—'):fmt(r.tokens)]];
-  const note=r.reason || (current ? current.repo+' #'+current.issue : r.events[0]?.message);
+  const note=deferredOnly(r)?`All ${fmt(r.deferred_repos.length)} pending repositories were deferred during screening.${r.config.discover_repos?'':' Automatic repository discovery was off.'}`:r.reason || (current ? current.repo+(current.source?' · '+current.source:' #'+current.issue) : r.events[0]?.message);
   return `<section class="batch">
     <div class="line">
       <div class="cluster"><select id="batch" aria-label="View batch">${state.runs.map(b=>opt(b.id,'Batch #'+b.id,r.id)).join('')}</select>
@@ -362,11 +383,14 @@ function screened(r) {
   return state.queue.issues.filter(i=>r?.screened_repos?.includes(i.repo.toLowerCase()));
 }
 function screeningResults(r) {
+  if(r?.findings?.length) return table(['Repository','Opportunity','Decision','Reason'],r.findings.map(i=>[
+    repoLink(i.repo),i.number?external(i.repo+'/issues/'+i.number,'#'+i.number+' '+i.title):e(i.title),
+    badge(i.status),e(i.reason)]));
   const deferred=r?.deferred_repos||[];
   const issues=screened(r);
   const evaluations=issues.length||!deferred.length?issueTable(issues):'';
   return evaluations+(deferred.length?table(['Repository','Screening'],deferred.map(name=>
-    [repoLink(name),'Manual verification plan required'])):'');
+    [repoLink(name),'Deferred during screening · see Activity'])):'');
 }
 function dashboard() {
   const r=selectedBatch(), q=state.queue;
@@ -383,11 +407,12 @@ function dashboard() {
       <a class="link" href="#repositories">Explore repositories ${icon('arrow')}</a></section>`}
     <div class="toolbar">${tabs([['jobs','Batch results',list.length],['screened','Screening'],['activity','Activity'],['patches','All patches',patches.length]],tab)}
       ${r?`<small>${fmt(r.screened)} repositories screened${r.deferred_repos?.length?` · ${fmt(r.deferred_repos.length)} deferred`:''}</small>`:''}</div>
-    <div class="results">${tab==='patches'?jobs(patches):tab==='screened'?screeningResults(r):tab==='activity'&&r?activity(r):r?jobs(list,r):blank('No batches yet.')}</div>`;
+    <div class="results">${tab==='patches'?jobs(patches):tab==='screened'?screeningResults(r):tab==='activity'&&r?activity(r):r?recovery(r)||jobs(list,r):blank('No batches yet.')}</div>`;
   if ($('#batch')) {
     $('#batch').onchange=ev=>{tab='jobs';location.hash='dashboard/'+ev.target.value;};
     $('#details').onclick=()=>details(r);
   }
+  if ($('#recover')) $('#recover').onclick=()=>find('compatible');
   if ($('#target')) $('#target').onclick=settings;
   if ($('#run')) $('#run').onclick=()=>submitRun('runs',{...state.defaults,retry_blocked:retryOnce});
   page.querySelectorAll('[data-action]').forEach(b=>b.onclick=()=>submitRun('runs/'+r.id+'/'+b.dataset.action,{}));
@@ -467,8 +492,9 @@ function repositories() {
     <div class="toolbar">${tabs([['repositories','Repositories',q.repos.length],['contributors','Contributors',q.contributors.length]],source)}
     ${filterBox('Search '+source)}</div>
     <div id="results" class="results ${source}"></div>
-    <div class="foot"><button id="leads" class="link">Opportunity shortlist ${icon('arrow')}</button>
+    <div class="foot">${state.universal?'<button class="link" id="compatible">Find compatible repositories</button>':''}<button id="leads" class="link">Opportunity shortlist ${icon('arrow')}</button>
     <button id="issues" class="link">Issue evaluations (${q.issues.length}) ${icon('arrow')}</button></div>`;
+  if($('#compatible')) $('#compatible').onclick=()=>find('compatible');
   $('#find').onclick=()=>find('repositories');
   $('#people').onclick=()=>find('contributors');
   $('#leads').onclick=()=>modal('Discovery',opportunityPanel(q.opportunities));
@@ -477,10 +503,12 @@ function repositories() {
 }
 function find(kind,login='') {
   const repos=kind==='repositories', c=state.defaults;
-  modal('Find '+kind,`<form id="searchForm">${repos?`<label>GitHub contributor<input id="login" maxlength="39" pattern="[A-Za-z0-9\\-]+" placeholder="All saved contributors" value="${e(login)}" ${state.queue.contributors.length?'':'required'}></label>
+  const title=kind==='compatible'?'compatible repositories':kind;
+  modal('Find '+title,`<form id="searchForm">${kind==='compatible'?
+    '<p>Check open issues, recent merges and contribution rules, then add up to 10 compatible projects to the queue. This search uses GitHub only.</p>':repos?`<label>GitHub contributor<input id="login" maxlength="39" pattern="[A-Za-z0-9\\-]+" placeholder="All saved contributors" value="${e(login)}" ${state.queue.contributors.length?'':'required'}></label>
     <p>Look for active repositories with recent merged PRs from at least five authors.</p>`:
     `<p>Check up to ${fmt(c.scan_size)} repositories and ${fmt(c.checks)} contributors. Add contributors with at least ${c.min_merges} merged PRs across ${c.min_repos} repositories in the last ${c.days} days.</p>`}
-    <button class="primary">Find ${kind}</button></form>`);
+    <button class="primary">Find ${title}</button></form>`);
   $('#searchForm').onsubmit=async ev=>{
     ev.preventDefault();
     const b=ev.target.querySelector('button');
@@ -489,7 +517,8 @@ function find(kind,login='') {
       const login=$('#login')?.value.trim()||'';
       await api('discovery/'+kind+'?login='+encodeURIComponent(login),{});
       $('dialog').close();
-      source=kind; search=''; offset=0;
+      source=kind==='compatible'?'repositories':kind; search=''; offset=0;
+      if(kind==='compatible') location.hash='repositories';
       await refresh();
     } catch(err){b.disabled=false;alertUser(err.message);}
   };

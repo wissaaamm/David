@@ -4,6 +4,7 @@ import argparse
 import asyncio
 from contextlib import closing
 import json
+import os
 import re
 import shutil
 import sqlite3
@@ -11,7 +12,7 @@ import subprocess
 import sys
 
 from discovery.find_repos import github_client, positive_int, read_repos
-from engineering import agent, environment, plan, repair, review, runner
+from engineering import agent, environment, plan, repair, review, runner, universal as offline_runtimes
 from evaluate import evaluate_repos as evaluation
 from evaluate.github_evidence import GitHubEvidence, availability
 from evaluate.inspection import Codex, validate_json
@@ -29,6 +30,10 @@ def queue(path, db, retry_blocked=False, *, runtime="auto", retry_preflight=Fals
         for repo, number, sha, status, unstarted in db.execute("""
             SELECT lower(repo),issue,sha,status,
                    directory IS NOT NULL AND NOT EXISTS (SELECT 1 FROM calls WHERE job=jobs.id)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM run_jobs r WHERE r.job=jobs.id AND r.directory IS NULL
+                       AND r.run=(SELECT max(run) FROM run_jobs WHERE job=jobs.id)
+                   )
             FROM jobs
         """):
             history[repo, number, sha] = status
@@ -107,11 +112,29 @@ def eligibility(github, repo, number):
     return availability(github.issue(repo, number))
 
 
+def offline_exclusion(metadata):
+    """Do not spend model quota where the offline handoff already rules out a project."""
+    from discovery.opportunities import LICENSE, MAX_REPO_KIB
+
+    if (metadata.get("diskUsage") or 0) > MAX_REPO_KIB:
+        return "Repository exceeds the engineering size limit"
+    if "licenseInfo" in metadata and not LICENSE.fullmatch((metadata["licenseInfo"] or {}).get("spdxId") or ""):
+        return "License needs manual review"
+    if (metadata.get("primaryLanguage") or {}).get("name") == "Go":
+        module = (metadata.get("goMod") or {}).get("text") or ""
+        if (not metadata.get("vendorModules") and re.search(r"(?m)^\s*require\s", module)
+                and not re.search(r"(?m)^\s*replace\s", module)):
+            return "Go module dependencies are not vendored for offline tests"
+    return ""
+
+
 def supports_automatic_runtime(metadata, requested):
     """Unknown language metadata leaves the existing evaluation path available."""
     primary = metadata.get("primaryLanguage")
     languages = metadata.get("languages")
     supported = set(plan.AUTOMATIC_RUNTIMES) if requested == "auto" else {requested}
+    if isinstance(requested, frozenset):
+        supported = {name for name, runtime in offline_runtimes.BY_NAME.items() if runtime in requested}
     if isinstance(primary, dict) and isinstance(primary.get("name"), str):
         # A Go or Rust repository may contain a few Python utility scripts.
         # Avoid spending evaluation quota on predominantly unsupported code.
@@ -223,13 +246,24 @@ async def run_target(root, db, config, *, resume=None, control=lambda: "", start
         started(log.run_id)
     args = argparse.Namespace(**config.model_dump(), evaluate=None, dry_run=False, limit=1, universal=universal)
     if universal:
-        args.runtime = 'python'
+        args.runtime = offline_runtimes.selected(config.runtime)
     try:
         client = github_client(require_auth=True)
         client.checkpoint = log.boundary
         github = GitHubEvidence(client)
+        if universal and resume is None:
+            from discovery.compatible import reuse_deferrals
+            pending = [name for name, (_, done) in flags(root).items() if not done]
+            scope = ",".join(sorted(args.runtime))
+            log.event("offline_runtimes", scope)
+            reused = 0 if config.fresh_repos else reuse_deferrals(db, log.run_id, pending, scope)
+            if reused:
+                log.event("screening_skipped", f"{reused} repositories still need manual plans (checked within 24h)")
         while approved(db, log.run_id) < config.target_patches:
             log.boundary()
+            if universal and config.fresh_repos:
+                from orchestration import automatic
+                return automatic.run(root, github, log, args.runtime, offline_exclusion)
             visited = {(repo.lower(), issue) for repo, issue in db.execute("""
                 SELECT repo,issue FROM run_jobs r JOIN jobs j ON r.job=j.id
                 WHERE r.run=? AND r.status NOT IN ('RUNNING','PAUSED')
@@ -244,6 +278,15 @@ async def run_target(root, db, config, *, resume=None, control=lambda: "", start
                 continue
 
             log.check("engineering")
+            if universal and config.max_repos and config.discover_repos:
+                from orchestration import automatic
+                if (config.discover_contributors and log.can_expand() and "cohort" not in log.expansion
+                        and not any(not done for _, done in flags(root).values())):
+                    try:
+                        expand(root, client, log)
+                    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+                        log.warn(f"Contributor search unavailable. {error}")
+                return automatic.run(root, github, log, args.runtime, offline_exclusion)
             screened = dict(db.execute("SELECT lower(repo),done FROM screenings WHERE run=?", (log.run_id,)))
             evaluated = sum(done >= 0 for done in screened.values())
             todo = [r for r, (_, done) in flags(root).items() if not done and not screened.get(r.lower())]
@@ -256,6 +299,11 @@ async def run_target(root, db, config, *, resume=None, control=lambda: "", start
                         log.warn(f"Discovery stopped for this run. {error}")
                         log.save_expansion(initial=True, seeds=[])
                     continue
+                if universal and screened and not evaluated and not visited:
+                    reason = f"All {len(screened)} pending repositories require manual plans."
+                    if not config.discover_repos:
+                        reason += " Automatic repository discovery is off."
+                    return log.end("EXHAUSTED", reason)
                 return log.end("EXHAUSTED", "No more eligible issues or queued repositories")
             repo = todo[0]
             if repo.lower() not in screened and evaluated >= config.max_repos:
@@ -269,6 +317,11 @@ async def run_target(root, db, config, *, resume=None, control=lambda: "", start
             if metadata is not None and not supports_automatic_runtime(metadata, args.runtime):
                 log.event("screening_skipped", f"{repo}: primary or reported language requires a manual verification plan")
                 db.execute("INSERT OR REPLACE INTO screenings(run,repo,done) VALUES (?,?,-1)",
+                           (log.run_id, repo))
+                continue
+            if universal and metadata and (reason := offline_exclusion(metadata)):
+                log.event("screening_skipped", f"{repo}: {reason}")
+                db.execute("INSERT OR REPLACE INTO screenings(run,repo,done) VALUES (?,?,-3)",
                            (log.run_id, repo))
                 continue
             db.execute("INSERT OR IGNORE INTO screenings(run,repo) VALUES (?,?)", (log.run_id, repo))
@@ -301,6 +354,11 @@ def target_options(root, args):
 
 def check_target_images(config):
     """Check that a runnable image is available before spending evaluation quota."""
+    if os.name == "nt":
+        from engineering import offline
+        if not all(offline.available(name) for name in sorted(offline_runtimes.selected(config.runtime))):
+            raise RuntimeError("A selected universal runner environment is unavailable")
+        return
     runtimes = plan.AUTOMATIC_RUNTIMES if config.runtime == "auto" else (config.runtime,)
     for runtime in runtimes:
         try:
@@ -342,7 +400,7 @@ def main(argv=None, *, root=runner.ROOT):
     run.add_argument("--effort", "--reasoning-effort")
     run.add_argument("--review-model")
     run.add_argument("--review-effort", choices=review.EFFORTS)
-    run.add_argument("--runtime", default="auto", choices=["auto", "python", "php"])
+    run.add_argument("--runtime", default="auto", choices=["auto", *(offline_runtimes.IMAGES if os.name == "nt" else plan.AUTOMATIC_RUNTIMES)])
     run.add_argument("--deps", default="auto", choices=environment.PROFILES)
     run.add_argument("--postgres", action="store_true")
     run.add_argument("--no-cache", action="store_true")
@@ -351,6 +409,9 @@ def main(argv=None, *, root=runner.ROOT):
     run.add_argument("--max-calls", type=positive_int, help="New model sessions across all stages")
     run.add_argument("--max-tokens", type=positive_int, help="Stop after this many reported tokens")
     run.add_argument("--max-repos", type=positive_int, help="Target mode evaluation cap")
+    if os.name == "nt":
+        run.add_argument("--fresh-repos", action="store_true",
+                         help="Use only unseen repositories for a target batch")
     run.add_argument("--discover-repos", action=argparse.BooleanOptionalAction, default=True)
     run.add_argument("--discover-contributors", action=argparse.BooleanOptionalAction, default=True)
     for option in ("rounds", "scan-size", "checks", "min-merges", "min-repos", "days"):
@@ -387,8 +448,11 @@ def main(argv=None, *, root=runner.ROOT):
             if args.target_patches and not preview:
                 config = target_options(root, args)
                 check_target_images(config)
-                outcome = asyncio.run(run_target(root, db, config))
+                outcome = asyncio.run(run_target(root, db, config, universal=os.name == 'nt'))
                 return int(outcome != "COMPLETED")
+            if os.name == "nt":
+                args.universal = True
+                args.runtime = offline_runtimes.selected(args.runtime)
             journal = Journal(db, args)
             try:
                 return asyncio.run(process(root, args, journal))

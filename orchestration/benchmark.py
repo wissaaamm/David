@@ -10,9 +10,10 @@ import tempfile
 
 from discovery import leads, opportunities, retrieval, shortlist
 from discovery.find_repos import github_client
-from engineering import offline_engineer
+from engineering import offline_engineer, universal
 from evaluate.github_evidence import GitHubEvidence
 from evaluate.inspection import Codex, TEXT, choices, object_schema, validate_json
+from orchestration import investigation
 from orchestration.state import BudgetStop, Journal, state
 
 
@@ -46,9 +47,13 @@ def evidence(row, source, github):
     start = max(0, line - 45)
     evidence = dict(lead=shortlist.card(row, 0), assessment=row["assessment"],
                     source_start=start + 1, source="\n".join(lines[start:line+56])[:14000])
+    if row.get("possible_callers"):
+        evidence["possible_callers"] = row["possible_callers"]
     if test in files:
         sample = files[test].decode().splitlines()
-        focus = next((i for i, s in enumerate(sample) if row["symbol"] and row["symbol"] in s), 0)
+        focus = (row.get("match", {}).get("test_line") or 0) - 1
+        if focus < 0:
+            focus = next((i for i, s in enumerate(sample) if row["symbol"] and row["symbol"] in s), 0)
         evidence.update(test_path=test, tests="\n".join(sample[max(0, focus-15):focus+45])[:4000])
     if row["number"]:
         issue = github.issue(row["repo"], row["number"])
@@ -56,10 +61,11 @@ def evidence(row, source, github):
             raise ValueError("Issue changed during investigation")
         evidence["issue"] = issue
     for prior in shortlist.prior_work(row)[:2]:
-        if prior["decision"] == "historical" and prior["number"]:
+        if prior["decision"] in {"historical", "prior"} and prior["number"]:
             pr = github.client.get(f"/repos/{row['repo']}/pulls/{prior['number']}")
             evidence.setdefault("prior_attempts", []).append(
-                dict(number=prior["number"], title=pr["title"], body=(pr["body"] or "")[:1200]))
+                dict(number=prior["number"], state=prior["state"], title=pr["title"],
+                     body=(pr["body"] or "")[:1200]))
     if len(json.dumps(evidence).encode()) > 65000:
         raise ValueError("Investigation context too large")
     return evidence
@@ -77,7 +83,7 @@ def ask(journal, model, phase, key, prompt, context, schema):
     return answer
 
 
-def investigate(root, github, row, model, *, evaluated=False):
+def investigate(root, github, row, model, *, evaluated=False, assess=None):
     # Reuse the same bare snapshot for policy/competition screening and deeper reads.
     with tempfile.TemporaryDirectory(prefix="david-investigate-") as temp:
         sources = []
@@ -86,17 +92,23 @@ def investigate(root, github, row, model, *, evaluated=False):
             sources.append(retrieval.DiscoverySource(temp, repo))
             return sources[0]
 
-        records, reason = opportunities.collect(row["repo"], github, source_factory=open_source,
+        options = {"hint": row["source_hint"]} if "source_hint" in row else {}
+        if row.get("automatic_scan"):
+            options["automatic"] = True
+        records, reason = opportunities.collect(row["repo"], github, source_factory=open_source, **options,
                                                cache_dir=shortlist.database(root).parent / "indexes")
         fresh = next((r for r in records if r["key"] == row["key"]), None)
         if evaluated:
             if (not fresh or fresh["status"] != "ELIGIBLE" or fresh["commit"] != row["commit"]
-                    or fresh["path"] not in row["paths"] or fresh["language"] != "Python"):
+                    or fresh["path"] not in row["paths"] or not universal.runtime_for(fresh)):
                 raise ValueError(reason or "Current issue, source or competing work requires re-evaluation")
             return fresh, evidence(dict(fresh, assessment=row["assessment"]), sources[0], github)
         if not fresh or shortlist.fingerprint(fresh, model) != shortlist.fingerprint(row, model):
             raise ValueError(reason or "Lead, commit or competing work changed. Refresh discovery")
-        return evidence(row, sources[0], github)
+        context = evidence(row, sources[0], github)
+        if assess:
+            return context, assess(sources[0], context)
+        return context
 
 
 def engineer_issue(root, args, repo, report, journal):
@@ -108,37 +120,52 @@ def engineer_issue(root, args, repo, report, journal):
                      paths={ref["path"] for ref in report["evidence"]}, assessment=diagnosis)
     row, context = investigate(root, github, candidate, args.evaluation_model, evaluated=True)
 
+    if isinstance(getattr(args, "runtime", None), frozenset) and universal.runtime_for(row) not in args.runtime:
+        raise ValueError("The refreshed source does not match the requested runtime")
+
     def request(phase, prompt, data, schema):
         return ask(journal, args.evaluation_model, phase, row["key"], prompt, data, schema)
 
     job = {}
     parent = root / "workspace/engineering"
     offline_engineer.run(parent, row, context, diagnosis, request, journal, job, args.review_model,
-                         dashboard=True, effort=args.review_effort)
+                         dashboard=True, effort=args.review_effort or "medium")
     if job["status"] != "APPROVED":
         from engineering.agent import RunStopped
         raise RunStopped(job["status"].lower(), f"Verification stopped ({job['status'].lower()}): {job['reason']}")
     return parent / job["directory"] / job["patch"]
 
 
-def run_job(root, directory, github, row, model, journal, job):
-    context = investigate(root, github, row, model)
-
+def run_job(root, directory, github, row, model, journal, job, *, dashboard=False):
     def request(phase, prompt, data, schema):
         return ask(journal, model, phase, row["key"], prompt, data, schema)
 
-    diagnosis = request("investigation", INVESTIGATE, context, DIAGNOSIS)
+    if row.get("automatic_scan"):
+        def assess(source, context):
+            def decide(phase, step, prompt, data, schema):
+                return ask(journal, model, phase, step, prompt, data, schema)
+
+            return investigation.assess(source, row, context, journal, decide)
+
+        context, diagnosis = investigate(root, github, row, model, assess=assess)
+    else:
+        context = investigate(root, github, row, model)
+        diagnosis = request("investigation", INVESTIGATE, context, DIAGNOSIS)
     job.update(diagnosis=diagnosis, status=diagnosis["decision"], reason=diagnosis["reason"])
     if job["status"] == "PASS":
         job["status"] = "PASS_OVER"
-    if diagnosis["decision"] != "READY":
+    if diagnosis["decision"] not in {"READY", "PROBE"}:
         return
     if any(not v.strip() for v in diagnosis.values()) or diagnosis["actual"] == diagnosis["expected"]:
         raise ValueError("Incomplete root cause or reproduction plan")
-    if row["language"] != "Python":
+    if not universal.runtime_for(row):
         job.update(status="MANUAL", reason="No automated universal runner plan for this runtime")
         return
-    offline_engineer.run(directory, row, context, diagnosis, request, journal, job, model)
+    if dashboard:
+        offline_engineer.run(directory, row, context, diagnosis, request, journal, job,
+                             journal.args.review_model, dashboard=True, effort=journal.args.review_effort)
+    else:
+        offline_engineer.run(directory, row, context, diagnosis, request, journal, job, model)
 
 
 def usage(db, info):

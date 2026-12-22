@@ -53,6 +53,10 @@ def state(path, *, readonly=False):
                 stage TEXT, message TEXT, created INTEGER DEFAULT (unixepoch())
             );
             CREATE INDEX IF NOT EXISTS timeline ON events(run,id);
+            CREATE TABLE IF NOT EXISTS run_leads (
+                run INTEGER REFERENCES runs, key TEXT, record TEXT NOT NULL, assessment TEXT,
+                PRIMARY KEY(run,key)
+            );
             CREATE TABLE IF NOT EXISTS screenings (
                 run INTEGER REFERENCES runs, repo TEXT COLLATE NOCASE, done INTEGER DEFAULT 0,
                 PRIMARY KEY(run,repo)

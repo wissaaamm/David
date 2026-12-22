@@ -20,6 +20,15 @@ CALL = re.compile(r"\b([A-Za-z_]\w{2,})\s*\(")
 LITERAL = re.compile(r"""["\x27\x60]([^"\x27\x60\n]{14,160})["\x27\x60]""")
 GENERATED = re.compile(r"generated (?:file|by)|do not edit", re.I)
 COMMENT = re.compile(r"^\s*(?://|#|/\*|\*)")
+GO_NON_CODE = re.compile(r"""//[^\n]*|/\*[\s\S]*?(?:\*/|\Z)|\x60[^\x60]*(?:\x60|\Z)|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'""")
+
+
+def test_code(path, lines):
+    """Preserve line numbers when ignoring embedded programs in Go test data."""
+    if path.endswith(".go"):
+        text = GO_NON_CODE.sub(lambda m: " " + "\n" * m[0].count("\n"), "\n".join(lines))
+        return text.split("\n")
+    return ["" if COMMENT.match(line) else line for line in lines]
 
 
 class DiscoverySource(BareSource):
@@ -174,11 +183,22 @@ class Match:
 
 
 def excerpt(lines, start, end, focus):
-    """Keep the declaration and the relevant part of the body within the card budget."""
-    if focus > start + 4:
-        nearby = "\n".join(lines[focus-1:min(end, focus+5)])
-        return lines[start][:180] + "\n…\n" + nearby[:720]
-    return "\n".join(lines[start:min(end, start+16)])[:900]
+    """Keep the contract, branch and its fall-through together when they fit."""
+    first = start
+    while first > max(0, start - 4) and COMMENT.match(lines[first-1]):
+        first -= 1
+    if end - first <= 48:
+        whole = "\n".join(lines[first:end])
+        if len(whole) <= 1200:
+            return whole
+    if focus == start:
+        docs = "\n".join(lines[first:start])[-200:]
+        body = "\n".join(lines[start:min(end, start+24)])[:990]
+        return docs + "\n" + body if docs else body
+    heading = "\n".join(lines[first:start+1])[-300:]
+    before = "\n".join(lines[max(start+1, focus-5):focus])[-160:]
+    branch = "\n".join(lines[focus:min(end, focus+18)])[:720]
+    return "\n".join([heading, "…", before, branch])
 
 
 class Index:
@@ -245,6 +265,10 @@ class Index:
             if COMMENT.match(line):
                 continue
             for literal in LITERAL.findall(line):
+                # Package paths and URLs often identify the affected version in
+                # a report. They are not diagnostics from the failing function.
+                if "/" in literal and not any(c.isspace() for c in literal):
+                    continue
                 if len(leads.words(literal)) >= 2 and literal in text:
                     return i
 
@@ -276,6 +300,7 @@ class Index:
                 if len(callers) == 2:
                     break
         direct = [p for p, lines in self.tests.items() if compatible(p)
-                  and any(pattern.search(line) for line in lines if not COMMENT.match(line))]
+                  and any(pattern.search(line) and leads.declaration(line, p) != name
+                          for line in test_code(p, lines))]
         test = leads.test_for(path, direct) or (direct[0] if len(direct) == 1 else "")
         return callers, callees[:2], test or leads.test_for(path, self.tests)

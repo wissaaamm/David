@@ -3,12 +3,15 @@ import base64
 from contextlib import contextmanager
 import hashlib
 import json
+import math
+import re
+import time
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 
-from engineering import runner, tools, verification
+from engineering import native, plan, runner, tools, universal, verification
 
 
 # No repository paths, model content, or test commands are interpolated into PowerShell.
@@ -18,10 +21,23 @@ $env:Path = "$env:LOCALAPPDATA\Programs\DockerDesktop\resources\bin;$env:Path"
 $base = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'OpenSource'
 $runner = Join-Path $base 'infra\docker\run-project.ps1'
 """
-RUN = SETUP + r"""
-& $runner -RepoPath (Get-Location).Path -Environment python -Command 'python -I /workspace/check.py'
-exit $LASTEXITCODE
+PYTHON_MODULES = None
+INVENTORY = """import json, pkgutil, sys
+names = set(sys.stdlib_module_names) | {m.name for m in pkgutil.iter_modules()}
+print("DAVID_MODULES " + json.dumps(sorted(names)))
 """
+PROBES = {"python": "python -I -m pytest --version && python -I /workspace/inventory.py", "node": "node --version",
+          "cpp": "cmake --version && ctest --version && ninja --version && gcc --version && g++ --version",
+          "go": "go version", "rust": "cargo --version && rustc --version",
+          "java": "java --version && javac --version"}
+
+
+def command(runtime, *, probe=False):
+    if runtime not in universal.IMAGES:
+        raise ValueError("Unsupported runner environment")
+    program = "python -I /workspace/check.py" if runtime == "python" else "bash /workspace/check.sh"
+    return (SETUP + f"& $runner -RepoPath (Get-Location).Path -Environment {runtime} "
+            f"-Command '{PROBES[runtime] if probe else program}'\nexit $LASTEXITCODE")
 
 
 def staging_root():
@@ -34,23 +50,29 @@ def staging_root():
     return parent
 
 
-def available():
+def available(runtime="python"):
     """Exercise the required toolchain without executing project files or installing dependencies."""
-    probe = SETUP + r"""
-& $runner -RepoPath (Get-Location).Path -Environment python -Command 'python -I -m pytest --version'
-exit $LASTEXITCODE
-"""
+    global PYTHON_MODULES
+    probe = command(runtime, probe=True)
     try:
         with tempfile.TemporaryDirectory(dir=staging_root(), prefix="david-preflight-") as folder:
+            if runtime == "python":
+                (Path(folder) / "inventory.py").write_text(INVENTORY, encoding="utf-8")
             result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", probe],
                                     cwd=folder, capture_output=True, timeout=45)
-            return result.returncode == 0 and b"Image: opensource-python:3.13" in result.stdout.splitlines()
+            lines = result.stdout.splitlines()
+            if result.returncode or f"Image: {universal.IMAGES[runtime]}".encode() not in lines:
+                return False
+            if runtime == "python":
+                raw = next((line.split(b" ", 1)[1] for line in lines if line.startswith(b"DAVID_MODULES ")), None)
+                PYTHON_MODULES = frozenset(json.loads(raw)) if raw else None
+            return True
     except (OSError, ValueError, subprocess.SubprocessError):
         return False
 
 
 def invoke(directory, timeout):
-    result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", RUN],
+    result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command("python")],
                             cwd=directory, stdin=subprocess.DEVNULL, capture_output=True,
                             timeout=timeout + 90)
     lines = [line[13:] for line in result.stdout.splitlines() if line.startswith(b"DAVID_RESULT ")]
@@ -59,10 +81,43 @@ def invoke(directory, timeout):
     return json.loads(lines[0])
 
 
+def execute_native(directory, runtime, edits, argv, remaining, record):
+    if (len(argv) != 6 or argv[:2] != ["david-native", runtime] or argv[2] not in ("regression", "full")
+            or not plan.SAFE_PATH.fullmatch(argv[3]) or remaining <= 0):
+        raise ValueError("Invalid native test plan")
+    (directory / "plan").write_bytes(f"{runtime}\n{argv[2]}\n{argv[3]}\n{math.ceil(remaining)}\n".encode())
+    manifest = []
+    for i, edit in enumerate(edits):
+        path = edit["path"]
+        if not plan.SAFE_PATH.fullmatch(path) or ".." in path.split("/"):
+            raise ValueError("Invalid edit path")
+        manifest.append(f"{path} {edit['before'] or 'new'}\n")
+        (directory / f"edit{i}").write_bytes(edit["content"].encode())
+    (directory / "edits").write_bytes("".join(manifest).encode())
+    start = time.monotonic()
+    result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command(runtime)],
+                            cwd=directory, stdin=subprocess.DEVNULL, capture_output=True, timeout=remaining + 90)
+    record["seconds"] = round(time.monotonic() - start, 3)
+    lines = [line for line in result.stdout.splitlines() if line.startswith(b"DAVID_NATIVE ")]
+    if (result.returncode or len(lines) != 1
+            or f"Image: {universal.IMAGES[runtime]}".encode() not in result.stdout.splitlines()):
+        raise RuntimeError(f"Missing or invalid universal runner response for {runtime}")
+    _, code, payload, log = (lines[0].split(b" ") + [b"", b""])[:4]
+    report = base64.b64decode(payload, validate=True)
+    record.update(excerpt=(report[-1200:] + base64.b64decode(log, validate=True))[-2000:].decode("utf8", "replace"),
+                  truncated=len(report) > 1200)
+    if int(code) in (124, 137):
+        raise TimeoutError("Native suite exceeded its time budget")
+    if int(code) in (125, 126, 127) or not report:
+        raise RuntimeError(f"{runtime} build or test discovery failed (exit {int(code)})")
+    return native.results(runtime, int(code), report, record)
+
+
 class Snapshot:
     """Only run edits whose canonical byte diff equals the verifier's requested side."""
 
-    def __init__(self, directory):
+    def __init__(self, directory, runtime="python"):
+        self.runtime = runtime
         self.directory = directory
         self.edits = {b"": []}
 
@@ -88,6 +143,8 @@ class Snapshot:
     def execute(self, changes, argv, remaining, record, quality=False):
         if changes not in self.edits:
             raise verification.InvalidPatch("Unrecognized patch bytes")
+        if self.runtime != "python":
+            return execute_native(self.directory, self.runtime, self.edits[changes], argv, remaining, record)
         config = dict(argv=argv, timeout=remaining, edits=self.edits[changes])
         (self.directory / "check.json").write_bytes(json.dumps(config).encode())
         result = invoke(self.directory, remaining)
@@ -97,18 +154,27 @@ class Snapshot:
             if result["returncode"] in (126, 127):
                 raise RuntimeError("Quality command unavailable")
             return {}
+        # Importing conftest.py can fail before JUnit initialization (pytest exit 4).
+        if result["returncode"] in (2, 4):
+            missing = re.search(r"ModuleNotFoundError: No module named '([\w.]+)'", result["excerpt"])
+            if missing:
+                raise RuntimeError(f"Pytest collection blocked by missing Python module {missing[1]}")
         if not xml:
             raise RuntimeError("Missing JUnit report")
         return verification.record_tests(record, xml, result["excerpt"].encode())
 
 
 @contextmanager
-def snapshot(tree, commit):
+def snapshot(tree, commit, runtime="python"):
     # Git metadata and repository-controlled paths never enter the host staging tree.
     with tempfile.TemporaryDirectory(dir=staging_root(), prefix="david-check-") as folder:
         directory = Path(folder)
-        shutil.copyfile(Path(__file__).with_name("offline_check.py"), directory / "check.py")
+        if runtime == "python":
+            shutil.copyfile(Path(__file__).with_name("offline_check.py"), directory / "check.py")
+        else:
+            script = Path(__file__).with_name("native_check.sh").read_text(encoding="utf-8")
+            (directory / "check.sh").write_bytes(script.encode())
         with (directory / "source.tar").open("xb") as archive:
             subprocess.run(["git", "-C", str(tree), "archive", "--format=tar", commit],
                            env=runner._git_env(), stdout=archive, timeout=60, check=True)
-        yield Snapshot(directory)
+        yield Snapshot(directory, runtime)

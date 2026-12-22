@@ -121,7 +121,9 @@ With the virtual environment active, use `python -m david ui`. David opens [the 
 - **Repositories** lists queued repositories and contributors. Find repositories from a single GitHub username or all saved contributors. Find contributors from recent outside merges in queued projects. These searches share the batch worker. The opportunity shortlist and issue evaluations are available below the list.
 - **Pull requests** shows the signed-in account's public PRs to other owners. Use **Refresh** to update the local snapshot. Search by repository, title or number and filter by status. The dashboard counts non-draft PRs opened since the selected batch started that explicitly link to its issues through GitHub closing references. The count can miss unlinked PRs. A local approval alone never counts as a submission.
 
-On Windows, the dashboard checks the universal Python runner before launch. READY issues must still match the pinned source and pass the current policy and competition checks. Engineering uses the evaluation model for the regression and a single focused edit, followed by independent verification and the selected reviewer. The dashboard preserves the other provider settings for the original CLI workflow. The standalone opportunity scanner also accepts source leads without issue numbers.
+On Windows, the dashboard and target CLI use the universal offline runner. Run settings default to all six language families. Choose one environment to narrow screening and preflight. READY issues must still match the pinned source and pass the current policy and competition checks. Engineering uses the evaluation model for the regression and a single focused edit, followed by independent verification and the selected reviewer. The dashboard preserves the other provider settings for the original CLI workflow. The standalone opportunity scanner also accepts source leads without issue numbers.
+
+If every pending project needs a manual plan, choose **Find compatible repositories** on the dashboard or the Repositories page. This one-time GitHub search adds up to ten new projects with recent activity, at least ten human merges from five authors including two outside contributors, and no detected model-assistance restrictions. It also checks for an unassigned bug candidate with complete discussion history and no linked open or merged fix. A language match alone cannot establish that dependencies are available offline. Run the next batch to evaluate the new projects. Windows batches reuse incompatible language checks for up to 24 hours only for the same selection of environments. Earlier Python-only deferrals are reconsidered automatically.
 
 **Pause** finishes the active issue. **Stop** prevents further work at the next safe checkpoint. Resume paused or interrupted batches using the batch selector. Unconfirmed calls require inspection before retry. Only one worker can run at a time.
 
@@ -148,6 +150,24 @@ The dashboard and CLI use the same target engine. This example **starts a live r
 ```
 
 Use `--no-discover-repos` or `--no-discover-contributors` to disable expansion. `--max-repos` caps evaluations. Use `--dry-run` for an offline preview of existing candidates only.
+
+### Automatic discovery on Windows
+
+In **Run settings**, enable **Discover new repositories** to consider source findings alongside issue reports. The normal queue gets first consideration. **Only use unseen repositories** starts a fresh sample, skipping saved jobs, queued projects and previous visits. Fresh runs use GitHub search across the selected languages and work even when the queue is empty. The target for fresh runs is the value of **Repositories to evaluate**. A short sample is reported as blocked.
+
+David checks recent external merges and the repository's license, contribution policy, test layout and competing work. The **Screening** tab shows holds and model decisions. A source finding refers to the file and symbol at a pinned commit. It may turn out to be correct behavior. The offline engineer must still reproduce an observable failure through the universal runner before editing the implementation. Approved patches stay local.
+
+David also checks tests for missing boundary cases. For example, a test named for a trailing comma might pass a well-formed object. A name mismatch is only a lead. The investigator must show that a public call violates an established requirement.
+
+After the initial assessment David can make up to two follow-ups per lead. It can request a literal search of source, callers, tests or documentation at the same revision. It can also propose a controlled experiment. The controller runs a valid input first and then checks for the predicted regression failure. Only the regression enters the patch. Verification replays it and compares existing tests on both revisions before independent review.
+
+David stops a disproved lead, defers inconclusive evidence and records unavailable dependencies as blocked. The journal preserves model responses and usage. Evidence requests share a 40,000 reported-token threshold per lead with the initial diagnosis. Before asking for another assessment David reserves three sessions and 45,000 tokens for regression, implementation and review. A controlled experiment replaces the regression drafting session.
+
+A review batch aims for six independent findings, three reports and one experiment on recently changed code. Other eligible leads can use empty slots. Review calls share the run's ledger with engineering. Discovery normally uses up to 20% of the token target and may extend to 30% for stronger evidence. The controller reserves four calls and up to 60,000 remaining tokens for a complete attempt. Usage is checked between calls, so the final call can overshoot. An unconfirmed call blocks further spending.
+
+For a live comparison, set one patch, 50 repositories, all six runtimes and fresh repositories. Start three batches. Include failed batches when dividing total reported tokens by distinct verified and approved patches. With zero approved patches the cost per approval is undefined. The target is two successful batches, at least one independently discovered bug and a cost below 200,000 tokens per approval.
+
+The Windows CLI can start the same fresh sample with `python -B -m david run --target-patches 1 --fresh-repos --max-repos 50 --runtime auto --no-discover-contributors`. This consumes live provider quota and updates local discovery state.
 
 ### Try one assignment manually
 
@@ -198,9 +218,28 @@ python -m david opportunities --scan 50 --same-as 9 --model MODEL_ID --engineer 
 python -m david opportunities --resume 10 --engineer --max-tokens 100000 --json
 ```
 
+To investigate a specific observation in public source, pass a JSON object on standard input. Include `repo` (owner/name), `commit` (full SHA), `path`, `line` (one-based), `title`, `evidence` and `check` (expected behavior to verify). For example, in PowerShell
+
+```powershell
+Get-Content -Raw lead.json | python -m david opportunities --scan 1 --source-lead --model MODEL_ID --max-tokens 125000 --engineer
+```
+
+This supplies a candidate for screening. A reviewed patch stays local until published separately.
+
 David investigates eligible `INVESTIGATE` verdicts, including leads without issue numbers. It refreshes policy, competing work and source evidence, checks the commit and asks for a root cause, observable failure and regression plan. Changed evidence requires a fresh scan. Features and unmeasured optimizations do not qualify as correctness fixes.
 
-The automatic route currently covers focused Python edits with existing pytest coverage and dependencies available offline. Other runtimes retain their investigation and require a manual plan. This route uses the Windows universal runner under `Documents/OpenSource/infra/docker` and stages an inert archive under `Documents/OpenSource/repos`. It needs the Python image. It never installs dependencies or falls back to a host test command. The model proposes a new test first. Only a matching failure unlocks an implementation edit. Independent verification replays the regression, related tests, full suite and quality checks on fresh snapshots. A separate reviewer checks verified patches. The command stops at local artifacts and leaves the regular issue queue untouched.
+The Windows controller stages an inert archive under `Documents/OpenSource/repos` and invokes `Documents/OpenSource/infra/docker/run-project.ps1` with the selected environment. Dependencies must be available offline. Each verification step uses a fresh snapshot. A predicted assertion failure must reproduce before the model proposes a source edit. Independent verification reruns the regression and compares the full suite on both sides, including test identities, failures and skips. The full run must discover the regression and preserve existing coverage. A separate reviewer checks verified patches. Benchmark artifacts remain local.
+
+| Environment | Supported automatic test layout |
+| --- | --- |
+| Python | pytest with existing related tests |
+| Go | Root Go module with a related package test, using `go test -json` |
+| Node.js / TypeScript | Node 24 built-in `node:test`, including directly executable TypeScript |
+| Rust | Root Cargo library with existing integration tests in `tests/`, using offline Cargo |
+| C / C++ | CMake and Ninja with CTest that automatically registers a new regression source |
+| Java | Standalone JDK assertion tests with `main` in `src/test/java/**/*Test.java` and sources in `src/main/java` |
+
+Frameworks needing other runners, generated test registration, unavailable dependencies or unsupported layouts require separate plans. The controller never installs dependencies or falls back to running tests on the host.
 
 See `workspace/benchmarks/scan-ID/report.json` for dispositions, evidence directories and totals. The default limits are 12 combined model sessions, 3 implementation calls and 20,000 reported tokens. Raise `--max-tokens` for larger investigations. Limits apply between calls. Resume reuses matching completed calls and stops on unknown usage. Tokens per verified patch include discovery, investigation, failed attempts and review. Cached verdicts add no new usage. With zero verified patches or missing usage the rate is unavailable. Approval is counted separately.
 
@@ -273,7 +312,7 @@ effort = "low"
 - **Detecting misleading test results.** Generated pytest plans give each subtest a separate identity so that JUnit can report its outcome. For a remaining pytest 9 subtest count mismatch, [preflight](engineering/preflight.py) can retry once with pytest 8.4.2 if project constraints allow it. Incomplete evidence blocks verification.
 - **Preventing repeated spend.** [SQLite checkpoints](orchestration/state.py) let interrupted runs reuse completed calls with matching inputs. By default each invocation allows three new engineering attempts and 12 model sessions. The controller checks the 500,000 reported-token threshold between calls. Override these with `--max-attempts`, `--max-calls` and `--max-tokens`. A final call can cross the threshold.
 
-The [Dockerfiles](workspace/docker) cover Python, PHP, Node.js, Go, Rust, Java and C++. Automatic verification plans currently cover Python and PHP. Target runs defer repositories whose primary language is unsupported and select issues citing implementation files in a single supported runtime. Previously evaluated mixed-language projects can use the runtime identified by the cited files. Deferred repositories remain in the queue for future support and do not consume the evaluation budget. All seven runtimes can use local plans through the engineering CLI. See [manual verification plans](engineering/manual-plans.md) for commands and reporting requirements by language. To include Docker integration tests, build all [runtime images](engineering/sandbox.py) and the [PostgreSQL image](engineering/postgres.py), then run the suite again with `$env:DAVID_DOCKER_TEST = '1'`.
+The [Dockerfiles](workspace/docker) cover Python, PHP, Node.js, Go, Rust, Java and C++. The legacy non-Windows planner covers Python and PHP. The Windows universal runner uses the six environments listed above. Target runs defer repositories whose primary language is unsupported and select issues citing implementation files in a single supported runtime. Previously evaluated mixed-language projects can use the runtime identified by the cited files. Deferred repositories remain in the queue for future support and do not consume the evaluation budget. All seven runtimes can use local plans through the engineering CLI. See [manual verification plans](engineering/manual-plans.md) for commands and reporting requirements by language. To include Docker integration tests, build all [runtime images](engineering/sandbox.py) and the [PostgreSQL image](engineering/postgres.py), then run the suite again with `$env:DAVID_DOCKER_TEST = '1'`.
 
 ## Roadmap
 

@@ -29,6 +29,7 @@ class Options(BaseModel):
     max_tokens: PositiveInt = Field(default_factory=lambda data: 200_000 * data["target_patches"])
     max_repos: int = Field(default_factory=lambda data: 10 * data["target_patches"], ge=0)
     discover_repos: bool = True
+    fresh_repos: bool = False
     discover_contributors: bool = True
     rounds: PositiveInt = 3
     scan_size: PositiveInt = 20
@@ -36,7 +37,7 @@ class Options(BaseModel):
     min_merges: PositiveInt = 10
     min_repos: PositiveInt = 5
     days: PositiveInt = 90
-    runtime: Literal["auto", "python", "php"] = "auto"
+    runtime: Literal["auto", "python", "php", "cpp", "go", "node", "rust", "java"] = "auto"
     deps: Literal["auto", "none", "composer", "pip", "laravel-database"] = "auto"
     postgres: bool = False
     no_cache: bool = False

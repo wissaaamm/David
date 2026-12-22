@@ -35,6 +35,14 @@ class CompetitionTests(unittest.TestCase):
         self.assertTrue(self.assess(pr(paths=()))[0])
         self.assertTrue(self.assess(pr(paths=("csv/read.go",)))[0])
 
+    def test_referenced_issue_requires_comparison_even_in_different_files(self):
+        for body in ("Refs #17.", "Ref: sample/lib#17", "References https://github.com/sample/lib/issues/17"):
+            hold, notes = self.assess(recent=[pr(state="MERGED", body=body)])
+            self.assertTrue(hold)
+            self.assertEqual(notes[0]["decision"], "review")
+        for body in ("Refs #170", "Refs other/lib#17", "Refs #18"):
+            self.assertFalse(self.assess(pr(state="MERGED", body=body))[0])
+
     def test_explicit_fixes_never_released(self):
         for state in ("OPEN", "MERGED"):
             self.assertTrue(self.assess(pr(), closing_prs=[pr(state=state)])[0])

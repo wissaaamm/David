@@ -22,6 +22,7 @@ query($owner: String!, $name: String!) {
     issues(first: 30, states: OPEN, orderBy: {field: UPDATED_AT, direction: DESC}) {
       nodes {
         number title body assignees(first: 1) { totalCount }
+        closedByPullRequestsReferences(first: 1) { totalCount }
         labels(first: 25) { nodes { name } pageInfo { hasNextPage } }
       }
     }
@@ -88,7 +89,31 @@ def hold_duplicates(found, other_issues=()):
                     break
 
 
-def collect(repo, github, *, source_factory=retrieval.DiscoverySource, cache_dir=None):
+def source_finding(source, hint):
+    """Accept a location and observation, never caller-supplied eligibility or executable commands."""
+    fields = {"repo": 150, "commit": 40, "path": 220, "title": 180, "evidence": 900, "check": 400}
+    if (not isinstance(hint, dict) or hint.keys() != fields.keys() | {"line"}
+            or any(not isinstance(hint[k], str) or not hint[k].strip() or len(hint[k]) > limit
+                   for k, limit in fields.items())):
+        raise ValueError("Invalid source lead fields")
+    path, line = hint["path"], hint["line"]
+    if (hint["commit"] != source.commit or not re.fullmatch("[0-9a-f]{40}", source.commit)
+            or type(line) is not int or line < 1 or path not in source.files or leads.is_test(path)
+            or leads.IGNORED_PATHS.intersection(path.lower().split("/"))
+            or leads.SECURITY_ISSUE.search(" ".join(hint[k] for k in fields))):
+        raise ValueError("Changed head or ineligible source lead")
+    files = dict(source.blobs([path]))
+    lines = files.get(path, b"").decode().splitlines()
+    if line > len(lines):
+        raise ValueError("Source location unavailable")
+    symbol = next((name for text in reversed(lines[:line]) if (name := leads.declaration(text, path))), "")
+    if not symbol:
+        raise ValueError("No enclosing declaration")
+    return leads.Lead(kind="correctness", symbol=symbol, **hint,
+                      excerpt="\n".join(lines[max(0, line-5):line+4])[:700])
+
+
+def collect(repo, github, *, source_factory=retrieval.DiscoverySource, cache_dir=None, hint=None, automatic=False):
     if not REPO_LINK.fullmatch("https://github.com/" + repo) or repo.split("/")[-1] in (".", "..", ""):
         raise ValueError("Invalid repository name")
     meta = github.repository(repo, QUERY)
@@ -103,7 +128,14 @@ def collect(repo, github, *, source_factory=retrieval.DiscoverySource, cache_dir
 
     issues = []
     candidates = [(kind, item) for item in meta["issues"]["nodes"] if (kind := leads.issue_kind(item))]
-    for kind, item in sorted(candidates, key=leads.discussion_priority)[:6]:
+    if automatic:
+        candidates = [(kind, item) for kind, item in candidates if kind == "bug"]
+    candidates.sort(key=leads.discussion_priority)
+    if automatic:
+        # Spend the six discussion reads on available reports first. Retain the
+        # full list for duplicate checks, and recheck all links before eligibility.
+        candidates.sort(key=lambda pair: bool(pair[1].get("closedByPullRequestsReferences", {}).get("totalCount")))
+    for kind, item in candidates[:6]:
         issue = github.issue(repo, item["number"])
         if issue:
             issues.append((kind, issue))
@@ -115,7 +147,24 @@ def collect(repo, github, *, source_factory=retrieval.DiscoverySource, cache_dir
         index, windows, tests = retrieval.build(source, repo, issues, changed, cache_dir)
         found = [leads.issue_lead(repo, source.commit, kind, issue, windows, tests, index=index)
                  for kind, issue in issues]
-        found.extend(leads.source_leads(repo, source.commit, windows, tests))
+        if hint is None:
+            found.extend(leads.source_leads(repo, source.commit, windows, tests))
+        else:
+            if hint["repo"] != repo:
+                raise ValueError("Source lead repository mismatch")
+            focused = source_finding(source, hint)
+            found.append(focused)
+
+        if automatic:
+            from discovery.test_signals import gaps
+            from discovery.signals import boundaries, caller_evidence, offline_test, test_calls
+            found = [f for f in found if f.kind in ("bug", "correctness")]
+            calls = test_calls(index)
+            found.extend(gaps(repo, source.commit, index, changed))
+            found.extend(boundaries(repo, source.commit, index, changed, calls))
+            for lead in found:
+                if not lead.hold and lead.path:
+                    lead.hold = offline_test(lead, source, index, tests, calls)
 
     records = {}
     reported = {(lead.path, lead.symbol) for lead in found if lead.number and lead.symbol}
@@ -125,7 +174,15 @@ def collect(repo, github, *, source_factory=retrieval.DiscoverySource, cache_dir
     for lead in found:
         if not lead.number and (lead.path, lead.symbol) in reported:
             continue
+        if hint is not None and lead is not focused:
+            continue
         record = lead.record()
+        if automatic:
+            record["automatic_scan"] = True
+            if record["status"] == "ELIGIBLE" and (sites := caller_evidence(index, lead)):
+                record["possible_callers"] = sites
+        if hint is not None:
+            record["source_hint"] = hint
         notes = checks.get(lead.number or (lead.path, lead.symbol))
         if notes:
             record["competition"] = notes
@@ -181,6 +238,7 @@ def configure(commands):
     cmd.add_argument("--max-tokens", type=positive_int, default=20000, help="Stop between calls at this token count")
     cmd.add_argument("--json", action="store_true", help="Print the full scan as JSON")
     cmd.add_argument("--progress", action="store_true", help="Report live repository counts on stderr")
+    cmd.add_argument("--source-lead", action="store_true", help="Read one pinned source observation as JSON on stdin")
     cmd.add_argument("--same-as", type=positive_int, metavar="ID", help="Scan the same queue members with fresh evidence")
     cmd.add_argument("--engineer", action="store_true", help="Investigate reviewed leads and verify local patches")
     cmd.add_argument("--max-calls", type=positive_int, default=12, help="Combined session limit with --engineer")
@@ -194,14 +252,28 @@ def run(root, args):
         raise ValueError("--same-as requires --scan with the original visit count")
     if args.model and (not args.scan or not re.fullmatch(r"[\w][\w.-]{0,99}", args.model)):
         raise ValueError("Supply a valid --model only with --scan")
+    hint = None
+    if getattr(args, "source_lead", False):
+        if args.scan != 1 or args.same_as:
+            raise ValueError("Use --source-lead with --scan 1 and no --same-as")
+        hint = json.loads(sys.stdin.read(8193))
+        if not isinstance(hint, dict) or not isinstance(hint.get("repo"), str):
+            raise ValueError("Expected one repository in the source lead")
     scan = args.show
     if args.scan or args.resume:
         path = shortlist.database(root)
         with exclusive_update(path), closing(shortlist.open_store(root)) as db:
             if args.scan:
                 github = GitHubEvidence(github_client(require_auth=True))
-                scan = scan_repos(root, db, github, args.scan, args.model, args.max_tokens,
-                                  progress=args.progress, same_as=args.same_as)
+                if hint is None:
+                    scan = scan_repos(root, db, github, args.scan, args.model, args.max_tokens,
+                                      progress=args.progress, same_as=args.same_as)
+                else:
+                    rows, reason = collect(hint["repo"], github, hint=hint,
+                                           cache_dir=path.parent / "indexes")
+                    if not rows:
+                        raise ValueError(reason or "Reported or unavailable source location")
+                    scan = shortlist.save_scan(db, rows, [], args.model, args.max_tokens, [hint["repo"]])
             else:
                 scan = args.resume
             model = shortlist.snapshot(db, scan)["model"]

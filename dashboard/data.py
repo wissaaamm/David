@@ -58,16 +58,28 @@ def history(db):
     if not db:
         return [], []
     runs = []
+    has_findings = db.execute("SELECT 1 FROM sqlite_master WHERE name='run_leads'").fetchone()
     for row in db.execute("SELECT * FROM runs ORDER BY id DESC"):
         rid = row["id"]
         events = [dict(e) for e in db.execute(
             "SELECT * FROM events WHERE run=? ORDER BY id DESC LIMIT 60", (rid,))]
+        for event in events:
+            if event["stage"] == "evaluation" and re.fullmatch(r"[0-9a-f]{64}(:[0-9a-f]{64})*", event["message"]):
+                event["message"] = "Evaluating shortlisted findings"
         screened = db.execute("SELECT count(*) FROM screenings WHERE run=? AND done>=0", (rid,)).fetchone()[0]
         screened_repos = [r[0] for r in db.execute(
             "SELECT lower(repo) FROM screenings WHERE run=? AND done=1", (rid,))]
         deferred = [r[0] for r in db.execute(
-            "SELECT repo FROM screenings WHERE run=? AND done=-1 ORDER BY repo COLLATE NOCASE", (rid,))]
-        runs.append(dict(id=rid, screened_repos=screened_repos, deferred_repos=deferred,
+            "SELECT repo FROM screenings WHERE run=? AND done<0 ORDER BY repo COLLATE NOCASE", (rid,))]
+        findings = []
+        if has_findings:
+            for raw, assessment in db.execute("SELECT record,assessment FROM run_leads WHERE run=?", (rid,)):
+                item, decision = json.loads(raw), json.loads(assessment or "{}")
+                findings.append(dict(repo=item["repo"], title=item["title"], number=item["number"],
+                                     status=decision.get("verdict", item["status"]),
+                                     reason=decision.get("rationale") or item["hold"]
+                                     or ", ".join(item["missing"]) or "Awaiting selection"))
+        runs.append(dict(id=rid, findings=findings, screened_repos=screened_repos, deferred_repos=deferred,
                          status=row["status"], reason=row["reason"], started=row["started"],
                          ended=row["ended"], config=json.loads(row["config"]), events=events,
                          screened=screened, approved=approved(db, rid), **usage(db, rid)))
@@ -80,6 +92,9 @@ def history(db):
         FROM jobs j LEFT JOIN run_jobs r ON j.id=r.job ORDER BY r.run DESC,j.updated DESC,j.id DESC
     """)]
     for job in jobs:
+        if isinstance(job["issue"], str):
+            job["source"] = job["issue"].removeprefix("correctness:")
+            job["issue"] = None
         if job["status"] == "FAILED" and job["detail"].startswith("Verification stopped (rejected):"):
             job["status"] = "REJECTED"
     return runs, jobs
@@ -104,14 +119,20 @@ def snapshot(root):
         if db:
             db.execute("BEGIN")
         runs, jobs = history(db)
-        queue = discovery(root, db, runtime="python" if os.name == "nt" else "auto")
+        defaults = run_defaults(root, runs)
+        runtime = defaults.get("runtime", "auto")
+        queue = discovery(root, db, runtime=david.offline_runtimes.selected(runtime) if os.name == "nt" else runtime)
     for job in jobs:
         job["has_patch"] = has_patch(root, job["directory"])
+    return dict(runs=runs, jobs=jobs, queue=queue, defaults=defaults, codex=catalog())
+
+
+def run_defaults(root, runs):
     saved = database(root).with_name("defaults.json")
     if saved.is_file():
         defaults = Options.model_validate_json(saved.read_text("utf-8")).model_dump()
     elif runs:
-        defaults = runs[0]["config"]
+        defaults = dict(runs[0]["config"])
     else:
         defaults = Options(effort="low").model_dump()
         if (root / "engineering.local.toml").exists():
@@ -122,7 +143,9 @@ def snapshot(root):
             defaults.update(provider=provider, model=model, effort=effort)
     # A retry always requires a fresh opt-in.
     defaults["retry_blocked"] = False
-    return dict(runs=runs, jobs=jobs, queue=queue, defaults=defaults, codex=catalog())
+    if os.name == "nt" and defaults.get("runtime") == "php":
+        defaults["runtime"] = "auto"
+    return defaults
 
 
 def patch(root, job, run):

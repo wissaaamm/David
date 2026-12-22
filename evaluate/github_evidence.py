@@ -87,6 +87,9 @@ class GitHubEvidence:
             query($owner: String!, $name: String!) {
               repository(owner: $owner, name: $name) {
                 isPrivate isArchived isDisabled hasIssuesEnabled
+                diskUsage licenseInfo { spdxId }
+                goMod: object(expression: "HEAD:go.mod") { ... on Blob { text } }
+                vendorModules: object(expression: "HEAD:vendor/modules.txt") { __typename }
                 primaryLanguage { name }
                 languages(first: 10, orderBy: {field: SIZE, direction: DESC}) { nodes { name } }
                 labels(first: 30, query: "bug") { nodes { name } }

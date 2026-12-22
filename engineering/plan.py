@@ -10,7 +10,7 @@ import re
 import sqlite3
 import subprocess
 
-from engineering import environment, reproduction, runner, sandbox
+from engineering import environment, reproduction, runner, sandbox, universal
 from engineering.verification import PYTEST_MAIN, Plan
 
 
@@ -136,12 +136,20 @@ def candidate_runtime(report, requested="auto"):
             continue
         if not _implementation(path):
             continue
+        if isinstance(requested, frozenset):
+            if not re.search(r"(_test|[.]test|[.]spec|Test|Tests|Spec)\.[^.]+$", name):
+                runtime = universal.BY_SUFFIX.get(path.suffix)
+                if runtime or path.suffix == ".php":
+                    runtimes.add(runtime or "php")
+            continue
         for runtime, extensions in environment.EXTENSIONS.items():
             if path.suffix in extensions:
                 runtimes.add(runtime)
     if len(runtimes) != 1:
         return None
     runtime = runtimes.pop()
+    if isinstance(requested, frozenset):
+        return runtime if runtime in requested else None
     return runtime if runtime in AUTOMATIC_RUNTIMES and requested in ("auto", runtime) else None
 
 

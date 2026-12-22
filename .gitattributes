@@ -1,0 +1,2 @@
+engineering/native_check.sh text eol=lf
+tests/native_fixture.sh text eol=lf

@@ -9,9 +9,10 @@ from evaluate.github_evidence import SECURITY_ISSUE
 
 URL = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/([1-9]\d{0,8})\b", re.I)
 PR_NUMBER = re.compile(r"\b(?:pr|pull request)\s*#([1-9]\d{0,8})\b", re.I)
-FIX = re.compile(r"\b(?:fix(?:es|ed)?|clos(?:e|es|ed)|resolv(?:e|es|ed)|address(?:es|ed)?)"
-                 r"[:\s]+(?:issue\s+)?(?:(?:https://github\.com/)?([\w.-]+/[\w.-]+))?"
-                 r"(?:#|/issues/)(\d+)\b", re.I)
+ISSUE_TARGET = (r"[:\s]+(?:issue\s+)?(?:(?:https://github\.com/)?([\w.-]+/[\w.-]+))?"
+                r"(?:#|/issues/)(\d+)\b")
+FIX = re.compile(r"\b(?:fix(?:es|ed)?|clos(?:e|es|ed)|resolv(?:e|es|ed)|address(?:es|ed)?)" + ISSUE_TARGET, re.I)
+REFERENCE = re.compile(r"\bref(?:s|erences)?" + ISSUE_TARGET, re.I)
 PARTIAL = re.compile(r"\b(?:partial(?:ly)?|part [1-9]|first step|follow[- ]up|remaining work)\b", re.I)
 PERF_WORK = re.compile(r"\b(?:perf|optimi[sz]\w*|allocat\w*|faster|speedup|overhead|"
                        r"short.circuit|lazy|eager|generator|comprehension|benchmark\w*)\b", re.I)
@@ -30,9 +31,13 @@ def number(repo, pr):
     return int(match[2]) if match and match[1].casefold() == repo.casefold() else None
 
 
-def fixes(repo, issue, text):
+def mentions(repo, issue, text, pattern):
     return any((not owner or owner.casefold() == repo.casefold()) and int(n) == issue
-               for owner, n in FIX.findall(text))
+               for owner, n in pattern.findall(text))
+
+
+def fixes(repo, issue, text):
+    return mentions(repo, issue, text, FIX)
 
 
 def similarity(lead, pr):
@@ -80,8 +85,9 @@ def candidates(repo, lead, issue, recent):
         if pr.get("state") == "CLOSED":
             continue
         exact, symbol, overlap = similarity(lead, pr)
-        body = pr.get("body") or ""
-        if not (exact or symbol or overlap >= 3 or (lead.number and fixes(repo, lead.number, body))):
+        text = pr.get("title", "") + "\n" + (pr.get("body") or "")
+        linked = lead.number and (fixes(repo, lead.number, text) or mentions(repo, lead.number, text, REFERENCE))
+        if not (exact or symbol or overlap >= 3 or linked):
             continue
         n = number(repo, pr)
         if n:
@@ -171,6 +177,8 @@ def classify(repo, lead, pr, origin):
         return "partial", "Possible partial coverage"
     if explicit or exact:
         return "competing", "Explicit issue fix" if explicit else "Same title"
+    if lead.number and mentions(repo, lead.number, text, REFERENCE):
+        return "review", "PR references this issue without closing it"
     if origin == "claimed":
         return "review", "Discussion reports an implementation"
     complete = (paths and not files.get("pageInfo", {}).get("hasNextPage", True)
@@ -178,6 +186,16 @@ def classify(repo, lead, pr, origin):
     if (complete and origin in {"search", "recent"} and pr["state"] == "MERGED"
             and overlap < 2 and different_intent(lead, title, body)):
         return "context", "Earlier merged edit with different intent"
+    # A shared file or identifier can identify the code under test rather than a fix.
+    # Keep earlier work visible for a current-source comparison. Issue links, partial
+    # fixes, overlapping behavior and incomplete metadata still require a hold.
+    if (complete and origin in {"search", "recent"} and pr["state"] == "MERGED"
+            and not lead.number and lead.kind == "correctness" and lead.path and lead.symbol
+            and test and lead.evidence and lead.check and title.strip() and not pr.get("isDraft")
+            and (same_file or symbol or lead.symbol.casefold() in text.casefold())):
+        subject = leads.terms(lead.title + " " + lead.check) - leads.terms(lead.symbol) - NOISE
+        if overlap < 2 and not (subject & leads.terms(text)):
+            return "prior", "Merged change shares code. Compare its behavior with the pinned source"
     if same_file:
         return "review", "Overlapping implementation or test"
     if symbol or overlap >= 2:
@@ -231,8 +249,10 @@ def assess(repo, github, found, issues, recent):
                 continue
             pr = metadata.get(n)
             decision, reason = classify(repo, lead, pr, origin)
-            notes.setdefault(key, []).append(dict(number=n, state=pr["state"] if pr else "UNKNOWN",
-                                                 decision=decision, reason=reason))
-            if decision not in {"context", "historical"}:
+            note = dict(number=n, state=pr["state"] if pr else "UNKNOWN", decision=decision, reason=reason)
+            if decision == "prior":
+                note["title"] = pr["title"][:180]
+            notes.setdefault(key, []).append(note)
+            if decision not in {"context", "historical", "prior"}:
                 lead.hold = lead.hold or f"Check competing work at https://github.com/{repo}/pull/{n} ({reason})"
     return notes

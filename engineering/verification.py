@@ -87,7 +87,11 @@ class Plan:
                 isinstance(arg, str) and arg and "\0" not in arg for arg in argv
             )):
                 raise ValueError(f"Invalid argument vector for {name}")
-            if not name.startswith("quality:") and sum(s.count("{junit}") for s in argv) != 1:
+            if argv[0] == "david-native":
+                if (len(argv) != 6 or argv[1:4] != [self.runtime, name, self.test]
+                        or name not in ("regression", "full") or argv[-1] != "{report}"):
+                    raise ValueError("Invalid native report command")
+            elif not name.startswith("quality:") and sum(s.count("{junit}") for s in argv) != 1:
                 raise ValueError(f"{name} requires one {{junit}} report path")
         if self.test not in self.regression:
             raise ValueError("Run the new test file directly in the regression command")
@@ -96,6 +100,12 @@ class Plan:
         if self.repository is not None and (self.repository.casefold() != repository.casefold()
                 or self.commit != commit or runtime not in ("auto", self.runtime)):
             raise ValueError("Verification plan belongs to a different repository, commit or runtime")
+
+    def budget(self, kind):
+        # Compiled plans rebuild from cold, offline snapshots on both sides.
+        if kind == "regression" and self.regression[0] == "david-native":
+            return self.budgets.get(kind, LIMITS["targeted"])
+        return self.budgets.get(kind, LIMITS[kind])
 
     def commands(self):
         yield "regression", self.regression
@@ -166,7 +176,7 @@ class SubtestMismatch(RuntimeError):
     """Pytest counted successful subtests without emitting their JUnit cases."""
 
 
-def junit(data):
+def junit(data, *, native=False):
     """Reject ambiguous, incomplete, or empty evidence instead of passing it."""
     if re.search(br"<!\s*(DOCTYPE|ENTITY)", data, re.I):
         raise ValueError("Unsupported XML declaration")
@@ -176,7 +186,11 @@ def junit(data):
     if root.tag not in ("testsuites", "testsuite"):
         raise ValueError("Expected JUnit XML")
     cases, messages = {}, {}
-    for suite in root.iter("testsuite"):
+    suites = list(root.iter("testsuite"))
+    # Node 24 places top-level test cases directly under testsuites.
+    if native and root.tag == "testsuites" and root.findall("testcase"):
+        suites.append(root)
+    for suite in suites:
         if not suite.findall("testsuite") and "tests" in suite.attrib:
             missing = int(suite.attrib["tests"]) - len(suite.findall("testcase"))
             if missing:
@@ -192,6 +206,8 @@ def junit(data):
                 if node is not None:
                     state = status
                     messages[key] = node.get("message", "") + "\n" + (node.text or "")
+                    if native and tag == "failure":
+                        messages[key] += "\n" + (case.findtext("system-out") or "")
             cases[key] = state
     if not cases:
         raise ValueError("No tests reported")
@@ -294,7 +310,7 @@ def verify_stages(execute, patch, plan, environment, *, cache=None):
         for name, argv in plan.commands():
             quality = name.startswith("quality:")
             kind = "quality" if quality else name
-            budget = plan.budgets.get(kind, LIMITS[kind])
+            budget = plan.budget(kind)
             stage = {"name": name, "argv": argv, "budget_seconds": budget}
             stages.append(stage)
             # Version 2 reflects the executable /build mount for native dependencies.

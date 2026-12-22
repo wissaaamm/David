@@ -5,6 +5,7 @@ from dataclasses import asdict, dataclass
 from pathlib import PurePosixPath
 import re
 
+from engineering.universal import runtime_for
 from evaluate.github_evidence import ERROR, REPRO, SECURITY_ISSUE, availability, likely_bug
 from evaluate.inspection import IGNORED_PATHS
 
@@ -198,7 +199,7 @@ class Lead:
         if self.match is None:
             fields.pop("match")
         return dict(fields, key=self.repo.lower() + "/" + key, language=language,
-                    automatic=language in ("Python", "PHP"), status=status, missing=missing,
+                    automatic=runtime_for(dict(path=self.path, language=language)) is not None, status=status, missing=missing,
                     difficulty=difficulty, reasons=reasons, score=sum(reasons.values()))
 
 

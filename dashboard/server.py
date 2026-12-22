@@ -51,8 +51,9 @@ def environment(root, options):
         name = getattr(options, role + "_model") or catalog["default"]
         checks[role.capitalize() + " model"] = bool(name and (not catalog["models"] or name in catalog["models"]))
     if UNIVERSAL:
-        images = {"python": offline.available()}
-        checks["Universal Python runner"] = images["python"]
+        runtimes = david.offline_runtimes.selected(options.runtime)
+        images = {name: offline.available(name) for name in sorted(runtimes)}
+        checks.update({f"Universal runner · {name}": ok for name, ok in images.items()})
     else:
         try:
             tags = subprocess.check_output(["docker", "image", "ls", "--format", "{{.Repository}}:{{.Tag}}"],
@@ -63,14 +64,14 @@ def environment(root, options):
         images = {runtime: tag in tags for runtime, tag in sandbox.IMAGES.items()}
         images["postgres"] = postgres.IMAGE in tags
         checks["Runtime image"] = (any(images[k] for k in ("python", "php")) if options.runtime == "auto"
-                                   else images[options.runtime])
+                                   else options.runtime in ("python", "php") and images[options.runtime])
         if options.postgres:
             checks["PostgreSQL"] = images["postgres"]
     with state(data.database(root), readonly=True) as db:
-        queue = data.discovery(root, db, options.retry_blocked, "python" if UNIVERSAL else options.runtime)
+        queue = data.discovery(root, db, options.retry_blocked, runtimes if UNIVERSAL else options.runtime)
     pending = sum(not r["processed"] for r in queue["repos"])
     checks["Queue"] = bool(queue["ready"] or options.max_repos and (
-        pending or options.discover_repos and (queue["contributors"] or
+        pending or options.discover_repos and (UNIVERSAL or queue["contributors"] or
                                               options.discover_contributors and queue["repos"])))
     return dict(checks=checks, images=images, ready=queue["ready"], pending=pending)
 
@@ -226,7 +227,7 @@ def application(root):
                     request=request if active else "")
 
     @app.post("/api/discovery/{kind}")
-    def discover(kind: Literal["contributors", "repositories"], login: str = ""):
+    def discover(kind: Literal["contributors", "repositories", "compatible"], login: str = ""):
         if len(login) > 39:
             raise HTTPException(422, "Invalid GitHub login")
         options = Options.model_validate(data.snapshot(root)["defaults"])

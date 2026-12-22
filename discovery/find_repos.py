@@ -313,7 +313,6 @@ def search_batch(github, scope, field, start, end, warn):
 
 def discover(github, contributors, today, seed_days, recent_days, min_merges, min_authors, *, warn=logging.warning):
     seed_start = today - timedelta(days=seed_days - 1)
-    recent_start = today - timedelta(days=recent_days - 1)
     repositories = {}
     for login in contributors:
         for status, field in (("is:merged", "merged"), ("is:closed is:unmerged", "closed")):
@@ -324,6 +323,12 @@ def discover(github, contributors, today, seed_days, recent_days, min_merges, mi
                 name = pr["repository_url"].removeprefix(REPO_PREFIX)
                 repositories[name.lower()] = name
 
+    return rank_repositories(github, repositories, today, recent_days, min_merges, min_authors, warn=warn)
+
+
+def rank_repositories(github, repositories, today, recent_days, min_merges, min_authors,
+                      *, min_outside=0, warn=logging.warning):
+    recent_start = today - timedelta(days=recent_days - 1)
     logging.info("Checking recent merges in %d candidate repositories.", len(repositories))
     recent_prs = defaultdict(list)
     names = sorted(repositories)
@@ -353,7 +358,7 @@ def discover(github, contributors, today, seed_days, recent_days, min_merges, mi
             authors.add(login)
             if pr.get("author_association") in OUTSIDE_ASSOCIATIONS:
                 outside_authors.add(login)
-        if len(merges) >= min_merges and len(authors) >= min_authors:
+        if len(merges) >= min_merges and len(authors) >= min_authors and len(outside_authors) >= min_outside:
             repo = recent_prs[name][0].get("repository") or github.get(f"/repos/{repositories[name]}")
             if not (repo["private"] or repo["archived"] or repo["disabled"]):
                 matches.append((len(outside_authors), len(merges), len(authors), repo["html_url"]))

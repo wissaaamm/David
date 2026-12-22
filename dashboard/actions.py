@@ -22,7 +22,13 @@ def discover(root, kind, options, login, progress):
     if kind == "repositories" and not names and not login:
         raise ValueError("Enter a GitHub login to start discovery.")
     client = repos.github_client(require_auth=True)
-    if kind == "repositories":
+    if kind == "compatible":
+        from discovery.compatible import find_compatible
+        added = find_compatible(client, existing, today, runtime=options.runtime, progress=progress, warn=warnings.append)
+        if added:
+            repos.write_links(queue, added)
+        kind = "compatible repositories"
+    elif kind == "repositories":
         seeds = [login] if login else sorted(names)
         progress(f"Searching contributions from {len(seeds)} account(s)")
         links, _ = repos.discover(client, seeds, today, 180, 90, 10, 5, warn=warnings.append)

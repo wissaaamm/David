@@ -11,7 +11,7 @@ import re
 import shutil
 import subprocess
 
-from engineering import runner, verification
+from engineering import runner, universal, verification
 from evaluate.inspection import Codex, NUM, TEXT, choices, object_schema, validate_json
 
 
@@ -161,9 +161,9 @@ def _context(evidence, plan, hunks, tree=None):
         guides = {name: blob(name).decode("utf-8", "replace")[:3000]
                   for name in ("CONTRIBUTING.md", "AGENTS.md") if files.get(name)}
         examples = {}
-        for arg in plan.targeted or []:
+        for arg in plan.targeted or (plan.full[4:5] if plan.full and plan.full[0] == "david-native" else []):
             path = arg.split("::", 1)[0]
-            if files.get(path) and path.endswith((".py", ".php")):
+            if files.get(path) and (Path(path).suffix in universal.BY_SUFFIX or path.endswith(".php")):
                 examples[path] = blob(path).decode("utf-8", "replace")[:5000]
                 break
     return dict(evidence, original_sources=originals, existing_tests=examples, project_guides=guides)
