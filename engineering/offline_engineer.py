@@ -67,7 +67,7 @@ def run(parent, row, context, diagnosis, request, journal, job, model, *, dashbo
         # No synthetic GitHub issue number for independent discoveries.
         hints = dict(actual=" ".join([row["path"], context.get("test_path", "")]))
         if runtime == "python":
-            sources, test, target, _, _ = plan._select(hints, entries, True)
+            sources, test, target, _, _ = plan._select(hints, entries, True, plan.pytest_patterns(entries, blob))
             if sources != [row["path"]]:
                 raise ValueError("Cannot isolate the indicated source")
             prompt = TEST

@@ -146,6 +146,8 @@ def source_paths(source, issues, changed, *, limit=MAX_FILES):
 
 
 def test_stem(path):
+    if path.endswith(".py") and {"test", "tests"}.intersection(PurePosixPath(path).parts[:-1]):
+        return re.sub(r"^test_?|_test$", "", PurePosixPath(path).stem.lower())
     return re.sub(r"^(test|bench)_|[_.]?(test|spec|bench)$", "", PurePosixPath(path).stem.lower())
 
 

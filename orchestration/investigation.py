@@ -55,12 +55,26 @@ def lookup(source, row, answer):
     preferred = (row["path"], row.get("match", {}).get("test"))
     hits.sort(key=lambda p: (p not in preferred, query.lower() not in p.lower(), p.count("/"), p))
     pattern = re.compile(re.escape(query) + (r"\s*\(" if scope == "callers" else ""), re.I)
-    excerpts = []
+    excerpts, definitions = [], []
+    seek_definition = scope == "source" and query.isidentifier()
     for name, data in source.blobs(hits[:240]):
         if b"\0" in data:
             continue
         lines = data.decode("utf-8", "replace").splitlines()
         if retrieval.GENERATED.search("\n".join(lines[:6])):
+            continue
+        if seek_definition:
+            found = next(((a, b) for a, b, name_ in retrieval.definitions(name, lines)
+                          if name_ == query), None)
+            if found:
+                start, end = found
+                excerpt = retrieval.definition_excerpt(lines, start, end)
+                if not leads.SECURITY_ISSUE.search(excerpt):
+                    definitions.append(dict(path=name, line=start+1, excerpt=excerpt))
+                if len(definitions) == 3:
+                    break
+                continue
+        if len(excerpts) == 3:
             continue
         for pos, line in enumerate(lines):
             if not pattern.search(line[:1000]):
@@ -71,9 +85,9 @@ def lookup(source, row, answer):
             if not leads.SECURITY_ISSUE.search(excerpt):
                 excerpts.append(dict(path=name, line=pos+1, excerpt=excerpt))
                 break
-        if len(excerpts) == 3:
+        if len(excerpts) == 3 and not seek_definition:
             break
-    return excerpts
+    return (definitions + excerpts)[:3]
 
 
 def room(log, key, step, reserve):

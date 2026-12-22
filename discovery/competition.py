@@ -154,6 +154,21 @@ def different_intent(lead, title, body):
     return False
 
 
+def unrelated_test_trace(lead, title, body, paths):
+    """An old test failure may print a shared method on a different receiver."""
+    if (not lead.number or not lead.symbol or not lead.path or not lead.evidence
+            or (lead.match or {}).get("confidence") != "high"
+            or not lead.match.get("test") or not all(map(leads.is_test, paths))):
+        return False
+    # Require a named class in the report and a different concrete receiver in
+    # the traceback. A bare mention or a similar title is insufficient.
+    classes = set(re.findall(r"\b[A-Z][a-zA-Z0-9]*[a-z][A-Z][a-zA-Z0-9]*\b", lead.title))
+    if len(classes) != 1 or next(iter(classes)).casefold() in (title + body).casefold():
+        return False
+    receiver = re.search(r"self = <(?:\w+\.)*(\w+) object at 0x[\da-fA-F]+>\s+def (\w+)\(", body)
+    return bool(receiver and receiver[2] == lead.symbol and body.count(lead.symbol) == 1)
+
+
 def classify(repo, lead, pr, origin):
     if not pr or pr.get("state") not in {"CLOSED", "MERGED", "OPEN"}:
         return "review", "PR details unavailable"
@@ -202,6 +217,9 @@ def classify(repo, lead, pr, origin):
         return "review", "Shared symbol or title terms"
     if pr.get("isDraft"):
         return "review", "Draft still open"
+    if (complete and origin == "search" and pr["state"] == "MERGED" and not overlap
+            and unrelated_test_trace(lead, title, body, paths)):
+        return "prior", "Historical test traceback on another class. Compare with the pinned source"
     if pr["state"] == "OPEN" and pr.get("updatedAt"):
         updated = datetime.fromisoformat(pr["updatedAt"])
         if datetime.now(timezone.utc) - updated > timedelta(days=90):

@@ -1,6 +1,8 @@
 """Build a pinned pytest or PHPUnit plan from evaluation evidence, without a model."""
 
 import argparse
+import configparser
+from fnmatch import fnmatchcase
 from contextlib import closing
 from dataclasses import asdict
 from datetime import date, datetime
@@ -9,6 +11,7 @@ from pathlib import Path, PurePosixPath
 import re
 import sqlite3
 import subprocess
+import tomllib
 
 from engineering import environment, reproduction, runner, sandbox, universal
 from engineering.verification import PYTEST_MAIN, Plan
@@ -112,9 +115,44 @@ def failure(report, override=None):
     return matches.pop()
 
 
-def _test(path):
+def pytest_patterns(entries, blob):
+    """Read only literal root-level test filenames. Never interpret pytest options."""
+    for name in ("pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg"):
+        if not entries.get(name):
+            continue
+        try:
+            raw = blob(name)
+            if not raw or len(raw) > 128 * 1024:
+                return ()
+            text = raw.decode("utf-8")
+            if name == "pyproject.toml":
+                pytest = tomllib.loads(text).get("tool", {}).get("pytest")
+                if pytest is None:
+                    continue
+                value = pytest.get("ini_options", pytest).get("python_files", [])
+            else:
+                ini = configparser.ConfigParser(interpolation=None)
+                ini.read_string(text)
+                section = "tool:pytest" if name == "setup.cfg" else "pytest"
+                if section not in ini and not name.endswith("pytest.ini"):
+                    continue
+                value = ini.get(section, "python_files", fallback="")
+        except (ValueError, AttributeError, RecursionError, configparser.Error):
+            return ()
+        patterns = value.split() if isinstance(value, str) else value
+        if not isinstance(patterns, list) or len(patterns) > 16:
+            return ()
+        return tuple(p for p in patterns if isinstance(p, str) and len(p) <= 80
+                     and re.fullmatch(r"[\w-]+\*?[\w-]*\.py|\*[\w-]+\.py", p, re.ASCII))
+    return ()
+
+
+def _test(path, patterns=()):
     name = path.name
-    return (name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))
+    configured = (bool(patterns) and name not in {"__init__.py", "conftest.py"}
+                  and any(p in {"tests", "test"} for p in path.parts[:-1])
+                  and any(fnmatchcase(name, p) for p in patterns))
+    return (name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py") or configured)
             or name.endswith("Test.php"))
 
 
@@ -174,7 +212,7 @@ def _hints(report, files, suffix):
     return [name for name in dict.fromkeys(mentioned) if name in files]
 
 
-def _select(report, entries, python):
+def _select(report, entries, python, patterns=()):
     suffix = ".py" if python else ".php"
     files = {name for name, regular in entries.items() if regular and name.endswith(suffix)
              and len(name) <= 220 and SAFE_PATH.fullmatch(name)
@@ -187,12 +225,12 @@ def _select(report, entries, python):
             sources = possible
     if not 1 <= len(sources) <= 8:
         raise ValueError("Cannot establish a focused source scope. Name exact implementation paths in the task")
-    tests = sorted(p for p in files if _test(PurePosixPath(p)))
+    tests = sorted(p for p in files if _test(PurePosixPath(p), patterns))
     if not tests:
         raise ValueError("No supported existing tests in the pinned tree")
     cited = [p for p in hints if p in tests]
     stems = {PurePosixPath(p).stem.lower() for p in sources}
-    related = [p for p in tests if re.sub(r"^test_|_test$|Test$", "", PurePosixPath(p).stem).lower() in stems]
+    related = [p for p in tests if re.sub(r"^test_?|_test$|Test$", "", PurePosixPath(p).stem).lower() in stems]
     choices = cited or related or (tests if len(tests) == 1 else [])
     if not choices:
         raise ValueError("Cannot identify related tests. Name an existing test path in the task")
@@ -229,7 +267,8 @@ def generate(repo, commit, runtime, entries, blob, report, *, expected_failure=N
     if runtime not in AUTOMATIC_RUNTIMES:
         raise ValueError(f"Automatic plans do not yet support {runtime}. Supply a trusted manual plan")
     python = runtime == "python"
-    sources, test, target, module, tests = _select(report, entries, python)
+    patterns = pytest_patterns(entries, blob) if python else ()
+    sources, test, target, module, tests = _select(report, entries, python, patterns)
     if python and report.get("python_example") is not None and expected_failure is None:
         _, signature = reproduction.example(report, sources)
     else:

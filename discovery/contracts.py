@@ -177,6 +177,8 @@ def compare(source, repo, index, changed, calls, found):
                 claim = candidate
                 break
         info = dict(contract=claim)
+        if references := retrieval.contract_references(index, path, name, claim["text"]):
+            info["referenced_definitions"] = references
         if conflict:
             pos, info["prediction"] = conflict
             excerpt = retrieval.excerpt(lines, start, end, pos)

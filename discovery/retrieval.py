@@ -9,6 +9,7 @@ import re
 import subprocess
 
 from discovery import leads
+from engineering import plan
 from evaluate.inspection import BareSource
 
 MAX_FILES = 2400
@@ -168,7 +169,11 @@ def build(source, repo, issues, changed, cache=None):
     sample = {p: files[p][:leads.MAX_LINES] for p in paths[:leads.MAX_FILES] if p in files}
     # Independent leads retain the original filename pairing even when a test body
     # was outside the read budget. Issue matching can also use direct calls.
-    return Index(files, checks, defs, cached), sample, [p for p in tests if BareSource.safe_path(p)]
+    index = Index(files, checks, defs, cached)
+    if any(p.endswith(".py") for p in checks):
+        index.pytest_patterns = plan.pytest_patterns(
+            source.files, lambda name: dict(read_files(source, [name])).get(name))
+    return index, sample, [p for p in tests if BareSource.safe_path(p)]
 
 
 @dataclass
@@ -203,8 +208,55 @@ def excerpt(lines, start, end, focus):
     return "\n".join([heading, "…", before, branch])
 
 
+def definition_excerpt(lines, start, end):
+    """Keep late contract rules when a long example separates them from the signature."""
+    first = start
+    while first > max(0, start-4) and COMMENT.match(lines[first-1]):
+        first -= 1
+    head = lines[first:start]
+    body = lines[start:min(start+96, end)]
+    if len(body) > 25:
+        # Skip doctest blocks including their output, up to the blank separator.
+        compact = []
+        example = False
+        for line in body:
+            if not line.strip():
+                example = False
+                continue
+            example |= line.lstrip().startswith(">>>")
+            if not example:
+                compact.append(line)
+        body = compact
+        if len(body) > 25:
+            body = body[:18] + ["..."] + body[-7:]
+    return "\n".join(s[:200] for s in [*head, *body])[:1800]
+
+
+def contract_references(index, path, symbol, claim):
+    """Resolve explicit call examples against unique definitions in the pinned index."""
+    language = leads.EXTENSIONS[PurePosixPath(path).suffix]
+    results = []
+    names = CALL.findall(claim) + re.findall(r":(?:func|meth):\x60(?:~?[\w.]+\.)?(\w+)\x60", claim)
+    for name in dict.fromkeys(names):
+        if name == symbol or name.lower() in leads.GENERIC:
+            continue
+        targets = [(p, a, b) for p, a, b in index.by_name.get(name, ())
+                   if leads.EXTENSIONS[PurePosixPath(p).suffix] == language
+                   and (language != "Go" or PurePosixPath(p).parent == PurePosixPath(path).parent)]
+        if len(targets) != 1:
+            continue
+        p, a, b = targets[0]
+        text = definition_excerpt(index.files[p], a, b)
+        if not leads.SECURITY_ISSUE.search(p + "\n" + text):
+            results.append(dict(symbol=name, path=p, line=a+1, excerpt=text))
+        if len(results) == 2:
+            break
+    return results
+
+
 class Index:
     def __init__(self, files, tests, defs, cached):
+        self.pytest_patterns = ()
         self.files, self.tests, self.defs, self.cached = files, tests, defs, cached
         self.by_name = defaultdict(list)
         for path, items in defs.items():

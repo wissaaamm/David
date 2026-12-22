@@ -172,7 +172,7 @@ def offline_test(lead, source, index, tests, calls):
             if missing:
                 return "Missing offline Python modules: " + ", ".join(missing[:5])
             hints = dict(actual=f"{lead.path} {test}")
-            sources, _, target, _, _ = plan._select(hints, source.files, True)
+            sources, _, target, _, _ = plan._select(hints, source.files, True, index.pytest_patterns)
             if sources != [lead.path] or target != test:
                 return "Ambiguous Python scope"
         else:
