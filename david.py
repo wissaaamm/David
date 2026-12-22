@@ -149,8 +149,8 @@ def offline_exclusion(metadata):
         return "License needs manual review"
     if (metadata.get("primaryLanguage") or {}).get("name") == "Go":
         module = (metadata.get("goMod") or {}).get("text") or ""
-        if not metadata.get("vendorModules") and external_go_requirements(module):
-            return "Go module dependencies are not vendored for offline tests"
+        if not metadata.get("vendorModules") and not metadata.get("goSum") and external_go_requirements(module):
+            return "Go dependencies are neither vendored nor pinned by go.sum"
     return ""
 
 

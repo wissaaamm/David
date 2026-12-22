@@ -139,3 +139,15 @@ cases. Inspect the timestamped JSON in `workspace/reproductions/`.
 Use Laravel #54401 as a benchmark. GitHub reported issues disabled on
 `laravel/framework` on December 16, 2026. Verify the current contribution
 route and issue status before treating it as a live PR opportunity.
+
+## Windows dependency preparation
+
+Use engineering/bundles.py and engineering/registry.py for supported public
+dependencies only. The isolated resolver receives static coordinates, never
+a checkout or credentials. It may fetch inert artifacts over allowlisted
+HTTPS only. The trusted fetcher enforces the allowlist in application code.
+No repository scripts, package execution or builds during
+resolution. Keep the cache private to the controller. All unpacking,
+installation and testing stays inside the offline universal runner.
+Follow OpenSource/AGENTS.md section 5.6. Never substitute the legacy
+networked installation path or relax run-project.ps1.

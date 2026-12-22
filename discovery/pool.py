@@ -53,6 +53,7 @@ def search(client, language, today, options, cursor=None, *, order="stars"):
     fields = [f'm{i}:object(expression:"HEAD:{path}") {{ __typename }}' for i, path in enumerate(markers)]
     if runtime == "go":
         fields.extend(['goMod:object(expression:"HEAD:go.mod") { ... on Blob { text } }',
+                       'goSum:object(expression:"HEAD:go.sum") { __typename }',
                        'vendorModules:object(expression:"HEAD:vendor/modules.txt") { __typename }'])
     request = SEARCH.replace("RUNTIME_MARKERS", " ".join(fields))
     payload = json.dumps(dict(query=request, variables=dict(query=query, after=cursor))).encode()

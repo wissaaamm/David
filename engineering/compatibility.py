@@ -30,7 +30,7 @@ def probe(session, runtime, target):
     record = {}
     failure = ""
     try:
-        session.execute(b"", command(runtime, target), TIMEOUT, record)
+        session.execute(b"", command(runtime, target), 120 if runtime == "go" else TIMEOUT, record)
     except (TimeoutError, subprocess.TimeoutExpired):
         failure = "baseline timed out"
     except (RuntimeError, ValueError, ElementTree.ParseError, KeyError):
@@ -58,7 +58,7 @@ def probe(session, runtime, target):
     return ""
 
 
-def check(rows):
+def check(rows, resolve=False):
     """Group equivalent targets within one immutable revision. Never cache across runs."""
     groups = defaultdict(lambda: defaultdict(list))
     for row in rows:
@@ -70,10 +70,14 @@ def check(rows):
         groups[row["repo"], row["commit"], runtime][key].append(row)
     for (repo, commit, runtime), targets in groups.items():
         with CAPACITY, runner.checkout(repo, commit) as tree, offline.snapshot(tree, commit, runtime) as session:
+            if resolve:
+                session.prepare(commit)
             for group in targets.values():
                 target = group[0]["match"]["test"]
                 reason = probe(session, runtime, target)
                 for row in group:
                     row["offline_check"] = dict(runtime=runtime, target=target, outcome=reason or "runnable")
+                    if resolve and session.bundle:
+                        row["offline_check"]["bundle"] = session.bundle
                     if reason:
                         row.update(status="HELD", hold=f"Offline {runtime} check: {reason}")

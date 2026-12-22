@@ -134,6 +134,13 @@ class Snapshot:
         self.runtime = runtime
         self.directory = directory
         self.edits = {b"": []}
+        self.bundle = None
+
+    def prepare(self, commit, expected=None):
+        from engineering import bundles
+        self.bundle = bundles.stage(self.directory, self.runtime, commit)
+        if expected and self.bundle != expected:
+            raise ValueError("Dependency bundle changed since screening")
 
     def edit(self, path, old, content):
         new = content.encode()

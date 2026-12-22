@@ -93,6 +93,17 @@ class OfflineChecks(unittest.TestCase):
         session.execute.assert_called_once()
         self.assertTrue(all("@example/core" in r["hold"] for r in screened))
 
+    def test_resolved_hash_flows_from_screening_to_eligible_lead(self):
+        row = dict(lead(), match=dict(test="tests/example.py"))
+        session = Mock(bundle="a"*64)
+        with patch.object(compatibility.runner, "checkout", return_value=nullcontext("bare")), \
+                patch.object(compatibility.offline, "snapshot", return_value=nullcontext(session)), \
+                patch.object(compatibility, "probe", return_value=""):
+            compatibility.check([row], resolve=True)
+        session.prepare.assert_called_once_with(row["commit"])
+        self.assertEqual(row["offline_check"]["bundle"], session.bundle)
+        self.assertEqual(row["offline_check"]["outcome"], "runnable")
+
     def test_no_assumption_of_success_from_missing_or_partial_results(self):
         session = Mock()
         for error in (TimeoutError(), ValueError("invalid"), RuntimeError("no JUnit")):

@@ -113,7 +113,13 @@ def run(parent, row, context, diagnosis, request, journal, job, model, *, dashbo
         else:
             spec = native.generate(repo, commit, runtime, row["path"], test, target, signature)
         write(directory, "plan.json", asdict(spec))
+        bundle = row.get("offline_check", {}).get("bundle")
         with offline.snapshot(tree, commit, runtime) as session:
+            if bundle:
+                session.prepare(commit, bundle)
+            elif dashboard and "offline_check" not in row and getattr(journal.args, "deps", None) == "auto":
+                session.prepare(commit)
+                bundle = session.bundle
             if probe:
                 control = session.edit(test, None, draft["control"].rstrip() + "\n")
                 result = {}
@@ -174,10 +180,12 @@ def run(parent, row, context, diagnosis, request, journal, job, model, *, dashbo
             fixed = replacement(data.decode(), edit)
             patch = session.combine(test_patch, session.edit(row["path"], ("100644", data), fixed))
         (directory / "changes.patch").write_bytes(patch)
-        env = dict(repository=repo, commit=commit, runtime=runtime, profile="none", postgres=False,
-                   images={runtime: universal.IMAGES[runtime]}, dependencies_sha256=None)
+        env = dict(repository=repo, commit=commit, runtime=runtime, profile="registry" if bundle else "none", postgres=False,
+                   images={runtime: universal.IMAGES[runtime]}, dependencies_sha256=bundle)
         # Recreate the snapshot and the diff, then test every side in its own disposable container.
         with offline.snapshot(tree, commit, runtime) as clean:
+            if bundle:
+                clean.prepare(commit, bundle)
             replay = clean.combine(clean.edit(test, None, draft["content"].rstrip() + "\n"),
                                    clean.edit(row["path"], ("100644", blob(row["path"])), fixed))
             if replay != patch:
@@ -189,8 +197,8 @@ def run(parent, row, context, diagnosis, request, journal, job, model, *, dashbo
         job.update(status=verdict["status"], reason=verdict["reason"])
         if not verdict["verified"]:
             return
-        result = dict(repository=repo, commit=commit, runtime=runtime, deps="none", postgres=False,
-                      preflight=dict(images=env["images"], dependencies_sha256=None),
+        result = dict(repository=repo, commit=commit, runtime=runtime, deps=env["profile"], postgres=False,
+                      preflight=dict(images=env["images"], dependencies_sha256=bundle),
                       verification_status="VERIFIED", stop_reason="verified", patch_sha256=verdict["patch_sha256"])
         write(directory, "result.json", result)
         review._evidence(directory)

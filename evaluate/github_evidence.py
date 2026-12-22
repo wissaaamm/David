@@ -90,6 +90,7 @@ class GitHubEvidence:
                 isPrivate isArchived isDisabled hasIssuesEnabled
                 diskUsage licenseInfo { spdxId }
                 goMod: object(expression: "HEAD:go.mod") { ... on Blob { text } }
+                goSum: object(expression: "HEAD:go.sum") { __typename }
                 vendorModules: object(expression: "HEAD:vendor/modules.txt") { __typename }
                 primaryLanguage { name }
                 languages(first: 10, orderBy: {field: SIZE, direction: DESC}) { nodes { name } }

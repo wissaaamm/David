@@ -6,7 +6,7 @@ import re
 import tokenize
 
 from discovery import leads, reachability, retrieval, test_signals
-from engineering import native, offline, plan, universal
+from engineering import environment, native, offline, plan, universal
 
 # A signal is an invitation to check a public contract, never proof of a defect.
 RULES = [
@@ -169,7 +169,8 @@ def offline_test(lead, source, index, tests, calls):
             if reason := unsupported_python(index, (lead.path, test, *configs)):
                 return reason
             missing = missing_imports(index, (lead.path, test, *configs), source.files, offline.PYTHON_MODULES)
-            if missing:
+            manifests = (*environment.REQUIREMENTS, "pyproject.toml", "tox.ini")
+            if missing and not any(path in source.files for path in manifests):
                 return "Missing offline Python modules: " + ", ".join(missing[:5])
             hints = dict(actual=f"{lead.path} {test}")
             sources, _, target, _, _ = plan._select(hints, source.files, True, index.pytest_patterns)

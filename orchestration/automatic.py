@@ -49,7 +49,7 @@ def candidates(root, github, log, exclude):
     return names
 
 
-def inspect(root, repo, github, runtimes, exclude, fresh):
+def inspect(root, repo, github, runtimes, exclude, fresh, resolve=False):
     try:
         if not fresh:
             meta = github.metadata(repo)
@@ -62,7 +62,7 @@ def inspect(root, repo, github, runtimes, exclude, fresh):
                                                 cache_dir=shortlist.database(root).parent / "indexes")
         # select returns ranked copies. Apply results to the original rows saved in the ledger.
         keys = {r["key"] for r in select(records, runtimes)}
-        compatibility.check([r for r in records if r["key"] in keys])
+        compatibility.check([r for r in records if r["key"] in keys], resolve=resolve)
         return records, reason
     except find_repos.GitHubUnavailable:
         raise
@@ -81,7 +81,8 @@ def collect(root, github, log, names, runtimes, exclude):
             log.boundary()
             group = remaining[offset:offset+3]
             log.event("screening", ", ".join(group))
-            work = [workers.submit(inspect, root, repo, github, runtimes, exclude, repo in fresh)
+            work = [workers.submit(inspect, root, repo, github, runtimes, exclude, repo in fresh,
+                                   getattr(log.args, "deps", "auto") == "auto")
                     for repo in group]
             for repo, future in zip(group, work):
                 rows, reason = future.result()

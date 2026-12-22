@@ -159,7 +159,7 @@ David checks recent external merges and the repository's license, contribution p
 
 David also checks tests for missing boundary cases. For example, a test named for a trailing comma might pass a well-formed object. A name mismatch is only a lead. The investigator must show that a public call violates an established requirement.
 
-Before automatic model review, David traces nearby argument assignments and guards in observed callers. It retains uncertain public paths and explicit reports. It checks the unmodified tests on the pinned revision through the offline runner. Python, Node and Java use the related test file. Go, Rust and CMake use the existing full test plan. Each target runs once per project scan, with a 45-second test budget and at most two simultaneous snapshots. Results describe baseline compatibility only. Verification still requires a reproduced failure and a clean replay.
+Before automatic model review, David traces nearby argument assignments and guards in observed callers. It retains uncertain public paths and explicit reports. It checks the unmodified tests on the pinned revision through the offline runner. Python, Node and Java use the related test file. Go, Rust and CMake use the existing full test plan. Each target runs once per project scan, with a 45-second test budget (120 seconds for cold Go builds) and at most two simultaneous snapshots. Results describe baseline compatibility only. Verification still requires a reproduced failure and a clean replay.
 
 If a helper experiment fails but investigation requests a caller-level probe, David requires a separate control and regression before editing. If the plan names an indexed caller, both generated files must contain a direct call to that same entry point. This lexical check can miss aliases and dynamic dispatch. It does not prove runtime reachability on its own.
 
@@ -247,7 +247,22 @@ The Windows controller stages an inert archive under `Documents/OpenSource/repos
 | C / C++ | CMake and Ninja with CTest that automatically registers a new regression source |
 | Java | Standalone JDK assertion tests with `main` in `src/test/java/**/*Test.java` and sources in `src/main/java` |
 
-Frameworks needing other runners, generated test registration, unavailable dependencies or unsupported layouts require separate plans. The controller never installs dependencies or falls back to running tests on the host.
+Frameworks needing other runners, generated test registration, unavailable dependencies or unsupported layouts require separate plans. The controller never installs dependencies or runs tests on the host.
+
+### Windows dependency bundles
+
+On Windows, automatic batches with `--deps auto` can prepare dependencies before model review. Use `--deps none` to skip registry requests during screening. The controller reads static manifests from the pinned archive. A separate non-root, read-only Python container receives a bounded JSON request on stdin with no mounts. Its HTTPS client restricts destinations to fixed public registry routes, checks TLS and public IPv4 addresses and rejects redirects except for a single signed Go proxy ZIP storage hop. This is an application-level allowlist. The existing test runner always has networking disabled.
+
+| Runtime | Supported public inputs |
+| --- | --- |
+| Go | Root go.mod requirements with complete go.sum module and archive hashes. Vendored modules stay local. |
+| Python | Static requirements and supported pyproject/TOX declarations, PyPI binary wheels only. Greedy resolution rejects conflicts. |
+| Node | npm lock v2 or v3 with public SHA-512 tarballs. Offline npm ci disables lifecycle scripts. |
+| Rust | crates.io packages with Cargo.lock checksums, prepared as a local directory source. |
+| Java | Direct literal Maven or Gradle coordinates with Maven Central SHA-256 sidecars on the javac classpath. No wrapper execution or transitive Maven resolution. |
+| C/C++ | CMake FetchContent archive URLs for pinned nlohmann/json 3.11.3 or 3.12.0 and GoogleTest 1.18.0. |
+
+Only the controller writes ignored bundles under `workspace/engineering/registry`. The cache key includes the worker, revision and coordinates. David checks the SHA-256 on reuse and requires the screening digest again at reproduction and independent verification. The runner unpacks each bundle inside temporary storage. The fetcher limits requests to 160 coordinates, 32 MiB per artifact (48 MiB for Go ZIP files) and 96 MiB aggregate. Unsupported dependency graphs, absent hashes and registry errors can defer projects. A successful download alone never establishes a runnable baseline. Existing framework and test-layout requirements still apply.
 
 See `workspace/benchmarks/scan-ID/report.json` for dispositions, evidence directories and totals. The default limits are 12 combined model sessions, 3 implementation calls and 20,000 reported tokens. Raise `--max-tokens` for larger investigations. Limits apply between calls. Resume reuses matching completed calls and stops on unknown usage. Tokens per verified patch include discovery, investigation, failed attempts and review. Cached verdicts add no new usage. With zero verified patches or missing usage the rate is unavailable. Approval is counted separately.
 

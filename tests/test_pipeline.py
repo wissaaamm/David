@@ -58,6 +58,7 @@ class PipelineTests(unittest.TestCase):
         project = dict(primaryLanguage={"name": "Go"}, licenseInfo={"spdxId": "MIT"},
                        diskUsage=300, goMod={"text": "module x\nrequire example.org/y v1.1.0"})
         self.assertIn("vendored", david.offline_exclusion(project))
+        self.assertFalse(david.offline_exclusion(dict(project, goSum={"__typename": "Blob"})))
         self.assertFalse(david.offline_exclusion(dict(project, vendorModules={"__typename": "Blob"})))
         self.assertFalse(david.offline_exclusion(dict(project, goMod={"text": "module x"})))
         def check(directives):

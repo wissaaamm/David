@@ -2,6 +2,8 @@
 import base64
 import hashlib
 import json
+import os
+import sys
 from pathlib import Path
 import stat
 import subprocess
@@ -32,11 +34,25 @@ def run(inputs, work):
         with path.open(mode) as output:
             output.write(edit["content"].encode())
 
+    env = os.environ.copy()
+    if (inputs / "deps.tar").is_file():
+        with tarfile.open(inputs / "deps.tar", "r:") as deps:
+            for item in deps:
+                if not item.isreg() or Path(item.name).parent != Path("python"):
+                    raise ValueError("Unexpected wheel bundle member")
+                deps.extract(item, work, filter="data")
+        wheels = sorted((work / "python").glob("*.whl"))
+        if wheels:
+            dest = work / "packages"
+            subprocess.run([sys.executable, "-I", "-m", "pip", "--isolated", "install", "--no-index",
+                            "--no-deps", "--only-binary=:all:", "--no-compile", "--target", str(dest),
+                            *map(str, wheels)], cwd=work, stdout=subprocess.DEVNULL, check=True, timeout=30)
+            env["PYTHONPATH"] = str(dest) + os.pathsep + env.get("PYTHONPATH", "")
     report = work / "report.xml"
     argv = [arg.replace("{junit}", str(report)) for arg in config["argv"]]
     started = time.monotonic()
     with tempfile.TemporaryFile(dir=work) as log:
-        result = subprocess.run(argv, cwd=root, timeout=config["timeout"], stdin=subprocess.DEVNULL,
+        result = subprocess.run(argv, cwd=root, env=env, timeout=config["timeout"], stdin=subprocess.DEVNULL,
                                 stdout=log, stderr=subprocess.STDOUT)
         size = log.tell()
         log.seek(max(0, size - 2000))
