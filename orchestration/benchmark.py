@@ -156,6 +156,10 @@ def run_job(root, directory, github, row, model, journal, job, *, dashboard=Fals
                 offline_engineer.run(directory, row, context, diagnosis, request, journal, job,
                                      journal.args.review_model, dashboard=True, effort=journal.args.review_effort,
                                      experiment=pair, confirm=confirm)
+                if job.get("status") == "PROBE":
+                    # Use the ordinary controlled probe path once, with its own evidence directory.
+                    journal.event("probe", "Testing the caller separately from the initial experiment")
+                    return job["diagnosis"]
                 return None
             return confirm()
 

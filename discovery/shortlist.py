@@ -137,7 +137,7 @@ def rank(records):
 
 
 def fingerprint(row, model):
-    ranking = {"selection", "assessment", "priority", "priority_reason", "deferred", "cached"}
+    ranking = {"selection", "assessment", "priority", "priority_reason", "deferred", "cached", "offline_check"}
     payload = {k: v for k, v in row.items() if k not in ranking}
     prior = prior_work(row)
     if prior:

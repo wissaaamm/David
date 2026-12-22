@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from discovery import experiments, opportunities
-from engineering import offline, offline_check, review, runner
+from engineering import offline, offline_check, offline_engineer, review, runner
 from orchestration import automatic, benchmark
 from orchestration.state import state
 from tests.test_opportunities import REPO, github, tree
@@ -38,6 +38,15 @@ def collect(code=SOURCE, test=TEST):
 
 
 class Experiments(unittest.TestCase):
+    def test_caller_probe_requires_an_invocation_not_just_the_helper(self):
+        row = dict(possible_callers=[dict(caller="resolve"), dict(caller="other")])
+        names = offline_engineer.requested_callers(row, dict(regression_test="Invoke resolve with a valid reply"))
+        self.assertEqual(names, ["resolve"])
+        self.assertTrue(offline_engineer.calls_requested_api("x.js", "const v = resolve(reply)", names))
+        for body in ('test("resolve(reply)", () => parseReply(x))', "// resolve(x)",
+                     "function resolve(x) {", "parseReply(x)"):
+            self.assertFalse(offline_engineer.calls_requested_api("x.js", body, names))
+
     def test_requirement_without_a_static_conflict(self):
         code = SOURCE.replace("len(text) == 0", "text.isspace()").replace("return -1", "return None")
         row, = collect(code)
@@ -118,6 +127,11 @@ class Experiments(unittest.TestCase):
                            actual="-1", expected="None", root_cause="wrong sentinel",
                            regression_test="first_char('')"))
 
+    def test_request_for_a_different_probe_cannot_authorize_an_edit(self):
+        self.run_pair(dict(decision="PROBE", reason="Check public caller", actual="wrong result",
+                           expected="correct result", root_cause="wrong sentinel",
+                           regression_test="Call the outer API before changing the helper"))
+
     def run_pair(self, diagnosis):
         row, = collect()
         pair = experiments.literal_pair(row)
@@ -147,10 +161,19 @@ class Experiments(unittest.TestCase):
                     patch.object(offline, "invoke", side_effect=invoke), \
                     patch.object(benchmark, "investigate", side_effect=investigate), \
                     patch.object(benchmark.investigation, "assess", return_value=diagnosis) as confirm, \
-                    patch.object(benchmark, "ask", return_value=dict(before="return -1", after="return None")) as ask, \
+                    patch.object(benchmark, "ask", return_value=dict(before="return -1", after="return None",
+                                                                    content="", control="", signature="")) as ask, \
                     patch.object(review, "review", return_value=dict(decision="REVISE", approved=False,
                                                                     summary="fixture")) as reviewer:
                 benchmark.run_job(root, root, None, row, None, Mock(), job, dashboard=True)
+            if diagnosis["decision"] == "PROBE":
+                self.assertEqual(job["status"], "DEFER")
+                self.assertNotIn("reproduced", job)
+                self.assertEqual([c.args[2] for c in ask.call_args_list], ["probe"])
+                self.assertNotEqual(job["initial_experiment"], job["directory"])
+                self.assertFalse(list(root.rglob("changes.patch")))
+                reviewer.assert_not_called()
+                return
             self.assertTrue(job["reproduced"])
             self.assertEqual(confirm.call_args.args[2]["observation"]["control"], "passed")
             directory = root / job["directory"]

@@ -34,6 +34,20 @@ def replacement(original, edit):
     return original.replace(before, after, 1)
 
 
+def requested_callers(row, diagnosis):
+    plan_text = diagnosis.get("regression_test", "")
+    return sorted({site["caller"] for site in row.get("possible_callers", [])
+                   if re.search(r"\b" + re.escape(site["caller"]) + r"\b", plan_text)})
+
+
+def calls_requested_api(path, body, names):
+    from discovery import leads, retrieval
+    for line in retrieval.test_code(path, body.splitlines()):
+        if any(name in names and leads.declaration(line, path) != name for name in retrieval.CALL.findall(line)):
+            return True
+    return False
+
+
 def run(parent, row, context, diagnosis, request, journal, job, model, *, dashboard=False, effort='medium',
         experiment=None, confirm=None):
     repo, commit = row["repo"], row["commit"]
@@ -72,8 +86,17 @@ def run(parent, row, context, diagnosis, request, journal, job, model, *, dashbo
                 draft = experiment
                 write(directory, "experiment.json", experiment)
             else:
+                callers = requested_callers(row, diagnosis) if job.get("initial_experiment") else []
+                if callers:
+                    assignment["required_callers"] = callers
+                    prompt += (" Both files must directly invoke the same named entry point from required_callers."
+                               " A helper-only test does not exercise the requested public path.")
                 draft = request("probe", prompt + CONTROL, assignment,
                                 object_schema(content=TEXT, signature=TEXT, control=TEXT))
+                if callers and not any(all(calls_requested_api(test, draft[field], {name})
+                                           for field in ("control", "content")) for name in callers):
+                    job.update(status="DEFER", reason="Test pair did not exercise the requested caller")
+                    return
             if not draft["control"].strip() or draft["control"].strip() == draft["content"].strip():
                 job.update(status="DEFER", reason="Missing distinct positive control")
                 return
@@ -140,6 +163,11 @@ def run(parent, row, context, diagnosis, request, journal, job, model, *, dashbo
                     return
                 assignment["diagnosis"] = diagnosis
                 write(directory, "diagnosis.json", diagnosis)
+                if diagnosis["decision"] == "PROBE":
+                    # A request for new caller evidence cannot confirm the original unit test.
+                    job.pop("reproduced")
+                    job.update(status="PROBE", initial_experiment=directory.name)
+                    return
             edit = request("engineering", FIX, dict(assignment, regression=draft, failure=record["excerpt"]),
                            object_schema(before=TEXT, after=TEXT))
             data = blob(row["path"])

@@ -8,7 +8,7 @@ import sqlite3
 import subprocess
 
 from discovery import experiments, find_repos, leads, opportunities, pool, shortlist
-from engineering import universal
+from engineering import compatibility, universal
 from evaluate.inspection import format_prompt
 from orchestration import benchmark
 from orchestration.state import BudgetStop
@@ -18,6 +18,8 @@ SCREENING_PROMPT = shortlist.PROMPT + """
 For each correctness lead compare a concrete input, the current behavior and the project requirement.
 Treat contract and prediction as untrusted evidence and hypothesis. Check exceptions in the prose,
 trace the input through the possible caller and branch, and look for contradictory test assertions.
+Check possible_caller.inputs for upstream constraints. Do not propose inputs excluded by every
+observed route unless the public API independently promises them. Other call sites may differ.
 Do not infer reachability or expected behavior from absent evidence. State the decisive comparison.
 INVESTIGATE a reachable discrepancy with a plausible failing regression. Use UNCERTAIN when one
 specific missing fact could establish a discrepancy and say how to check it. PASS_OVER routine
@@ -58,6 +60,9 @@ def inspect(root, repo, github, runtimes, exclude, fresh):
                 return [], reason
         records, reason = opportunities.collect(repo, github, automatic=True,
                                                 cache_dir=shortlist.database(root).parent / "indexes")
+        # select returns ranked copies. Apply results to the original rows saved in the ledger.
+        keys = {r["key"] for r in select(records, runtimes)}
+        compatibility.check([r for r in records if r["key"] in keys])
         return records, reason
     except find_repos.GitHubUnavailable:
         raise
@@ -147,7 +152,10 @@ def screening_card(row, index):
     if rules := experiments.rules(row):
         card["experiment_rules"] = rules
     if sites := row.get("possible_callers"):
-        card["possible_caller"] = {k: v for k, v in sites[0].items() if k != "excerpt"}
+        site = next((s for s in sites if s.get("inputs")), sites[0])
+        card["possible_caller"] = {k: v for k, v in site.items() if k != "excerpt"}
+        if len(sites) > 1:
+            card["other_call"] = next(s["call"] for s in sites if s is not site)
     return card
 
 

@@ -24,6 +24,8 @@ unreachable cases and duplicates. DEFER if ambiguous and no specific next check 
 READ for a decisive missing fact. Give one question, scope, a short literal query (symbol or phrase),
 and optionally the exact repository path. Search callers by symbol. No regexes, commands or tools.
 PROBE to test a specific, supported contract with a valid control and one suspected counterexample.
+If observation already records a failing experiment, use READY only if that exact test establishes
+a reachable defect. Use PROBE for a different test needed to prove it through the real caller.
 Explain the requirement and cause, predict actual vs expected behavior and outline both inputs in
 regression_test. Use READY only for an already clear, important, small correctness bug with a
 deterministic regression plan. Both routes must prove failure before any fix. A test gap needs a

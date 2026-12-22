@@ -156,7 +156,7 @@ def collect(repo, github, *, source_factory=retrieval.DiscoverySource, cache_dir
             found.append(focused)
 
         if automatic:
-            from discovery import contracts
+            from discovery import contracts, reachability
             from discovery.test_signals import gaps
             from discovery.signals import boundaries, caller_evidence, offline_test, test_calls
             found = [f for f in found if f.kind in ("bug", "correctness")]
@@ -183,6 +183,8 @@ def collect(repo, github, *, source_factory=retrieval.DiscoverySource, cache_dir
             record["automatic_scan"] = True
             if record["status"] == "ELIGIBLE" and (sites := caller_evidence(index, lead)):
                 record["possible_callers"] = sites
+                if reason := reachability.exclusion(record, sites):
+                    record.update(status="HELD", hold=reason)
         if hint is not None:
             record["source_hint"] = hint
         notes = checks.get(lead.number or (lead.path, lead.symbol))

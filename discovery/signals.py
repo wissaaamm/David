@@ -5,7 +5,7 @@ from pathlib import PurePosixPath
 import re
 import tokenize
 
-from discovery import leads, retrieval, test_signals
+from discovery import leads, reachability, retrieval, test_signals
 from engineering import native, offline, plan, universal
 
 # A signal is an invitation to check a public contract, never proof of a defect.
@@ -214,10 +214,13 @@ def caller_evidence(index, lead):
                 if not pattern.search(code[pos]):
                     continue
                 context = "\n".join(lines[max(start, pos-3):min(end, pos+4)])
-                if not leads.SECURITY_ISSUE.search(context):
-                    result.append(dict(path=path, line=pos+1, caller=caller, call=lines[pos].strip()[:240],
-                                       excerpt=context[:1000]))
                 if len(result) == 2:
+                    result[0]["partial"] = True
                     return result
-                break
+                if not leads.SECURITY_ISSUE.search(context):
+                    site = dict(path=path, line=pos+1, caller=caller, call=lines[pos].strip()[:240],
+                                excerpt=context[:1000])
+                    if inputs := reachability.trace(code, start, pos, symbol, lines):
+                        site["inputs"] = inputs
+                    result.append(site)
     return result
