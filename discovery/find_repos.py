@@ -216,6 +216,11 @@ class GitHub:
                     raise failure from exc
                 logging.info("GitHub returned %d. Retrying in %d seconds.", exc.code, max(1, delay))
                 time.sleep(max(1, delay))
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                # A connection can terminate mid-body even after HTTP 200.
+                if attempt == 2:
+                    raise OSError("GitHub returned invalid or incomplete JSON after three attempts") from exc
+                time.sleep(2**attempt)
             except (HTTPException, URLError, TimeoutError, ConnectionError, EOFError, subprocess.TimeoutExpired) as exc:
                 if attempt == 2:
                     raise OSError(f"Could not read the GitHub API response: {exc}") from exc
@@ -401,16 +406,22 @@ def positive_int(value):
     return number
 
 
+def github_login(cli):
+    """A slow CLI startup is recoverable. Never retry a rejected login."""
+    for timeout in (15, 30):
+        try:
+            return subprocess.run([cli, "auth", "status", "--hostname", "github.com"],
+                                  capture_output=True, timeout=timeout, check=False).returncode == 0
+        except subprocess.TimeoutExpired as exc:
+            if timeout == 30:
+                raise OSError("GitHub login check timed out twice. Check GitHub connectivity.") from exc
+
+
 def github_client(*, require_auth=False):
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
     cli = shutil.which("gh")
-    if cli:
-        status = subprocess.run(
-            [cli, "auth", "status", "--hostname", "github.com"],
-            capture_output=True, timeout=15, check=False,
-        )
-        if status.returncode != 0:
-            cli = None
+    if cli and not github_login(cli):
+        cli = None
     if token or cli:
         return AuthenticatedGitHub(token, cli)
     if require_auth:

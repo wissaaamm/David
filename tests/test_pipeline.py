@@ -60,6 +60,20 @@ class PipelineTests(unittest.TestCase):
         self.assertIn("vendored", david.offline_exclusion(project))
         self.assertFalse(david.offline_exclusion(dict(project, vendorModules={"__typename": "Blob"})))
         self.assertFalse(david.offline_exclusion(dict(project, goMod={"text": "module x"})))
+        def check(directives):
+            return david.offline_exclusion(dict(project, goMod={"text": "module x\n" + directives}))
+
+        require = "require example.org/y v1.1.0\n"
+        self.assertIn("vendored", check(require + "replace example.org/y => example.org/fork v1.1.1"))
+        self.assertIn("vendored", check(require + "replace example.org/other => ./other"))
+        self.assertIn("vendored", check(require + "replace example.org/y v1.0.0 => ./y"))
+        self.assertIn("vendored", check(require + "replace example.org/y => ../y"))
+        self.assertFalse(check(require + "replace example.org/y => ./y"))
+        self.assertIn("vendored", check(require + "replace example.org/y => ./y\n"
+                                          "replace example.org/y v1.1.0 => example.org/fork v1.2.0"))
+        group = "require (\n example.org/y v1.1.0\n example.org/z v2.0.0 // indirect\n)\n"
+        self.assertIn("vendored", check(group + "replace example.org/y => ./y"))
+        self.assertFalse(check(group + "replace (\n example.org/y => ./y\n example.org/z v2.0.0 => ./z\n)"))
         self.assertIn("size", david.offline_exclusion(dict(project, diskUsage=110000)))
         self.assertIn("License", david.offline_exclusion(dict(project, licenseInfo=None)))
 

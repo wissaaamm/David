@@ -114,9 +114,22 @@ class BenchmarkTests(unittest.TestCase):
                 path = asyncio.run(david.engineer(root, args, "org/sample", report, journal))
             self.assertEqual(path, root / "workspace/engineering/run-1/changes.patch")
 
+    def test_preflight_reports_the_cause_without_forwarding_process_output(self):
+        with patch.object(offline, "staging_root", return_value=None), patch.object(
+                offline.subprocess, "run") as probe:
+            probe.return_value = SimpleNamespace(returncode=1, stdout=b"",
+                stderr=b"host details\nDocker Engine is unavailable. Start Docker Desktop.\n")
+            self.assertEqual(offline.preflight_error("cpp"), "Docker Engine is unavailable. Start Docker Desktop.")
+            probe.return_value.stderr = b"host details\nRequired Docker image is missing: opensource-go:1"
+            self.assertIn("opensource-go:1", offline.preflight_error("go"))
+            probe.return_value.stderr = b"host details"
+            self.assertNotIn("host details", offline.preflight_error("go"))
+            probe.side_effect = offline.subprocess.TimeoutExpired("command", 45)
+            self.assertIn("timed out", offline.preflight_error("go"))
+
     def test_preflight_requires_an_approved_runner_result(self):
         with patch.object(offline, "staging_root", return_value=None), patch.object(
-                offline.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout=b"")) as probe:
+                offline.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout=b"", stderr=b"")) as probe:
             self.assertFalse(offline.available())
             command = probe.call_args.args[0][-1]
             self.assertIn("run-project.ps1", command)

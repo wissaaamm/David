@@ -27,6 +27,32 @@ def page(identifier, cursor=None):
 
 
 class DiscoverySearchTests(unittest.TestCase):
+    def test_truncated_github_response_retries_without_accepting_partial_data(self):
+        client = repos.AuthenticatedGitHub()
+        client.read_response = Mock(side_effect=[b'{"data": [1', b'{"data":[1,2]}'])
+        with patch.object(repos.time, "sleep"):
+            self.assertEqual(client.request("/graphql", b"{}"), {"data": [1, 2]})
+            client.read_response = Mock(return_value=b'{"data":')
+            with self.assertRaisesRegex(OSError, "incomplete JSON"):
+                client.request("/graphql", b"{}")
+            self.assertEqual(client.read_response.call_count, 3)
+
+    def test_auth_retry_only_on_timeout(self):
+        timeout = repos.subprocess.TimeoutExpired("gh", 15)
+        with patch.object(repos.shutil, "which", return_value="gh"), patch.dict(repos.os.environ, {}, clear=True), \
+                patch.object(repos.subprocess, "run") as check:
+            check.side_effect = [timeout, Mock(returncode=0)]
+            self.assertIsInstance(repos.github_client(require_auth=True), repos.AuthenticatedGitHub)
+            self.assertEqual(check.call_count, 2)
+            check.reset_mock()
+            check.side_effect = [Mock(returncode=1)]
+            with self.assertRaisesRegex(OSError, "Sign in"):
+                repos.github_client(require_auth=True)
+            self.assertEqual(check.call_count, 1)
+            check.side_effect = [timeout, timeout]
+            with self.assertRaisesRegex(OSError, "timed out"):
+                repos.github_client(require_auth=True)
+
     def test_expensive_late_page_discards_partial_data_and_restarts_each_half(self):
         client = repos.AuthenticatedGitHub()
         client.request = Mock(side_effect=[

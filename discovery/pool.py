@@ -45,9 +45,9 @@ MARKERS = {"go": ["go.mod"], "cpp": ["CMakeLists.txt"], "java": ["src/test/java"
            "rust": ["Cargo.toml", "src/lib.rs", "tests"]}
 
 
-def search(client, language, today, options, cursor=None):
+def search(client, language, today, options, cursor=None, *, order="stars"):
     query = (f"is:public archived:false fork:false language:{language} size:50..12000 "
-             f"stars:75..15000 pushed:>={today - timedelta(days=30)} sort:stars-desc")
+             f"stars:75..15000 pushed:>={today - timedelta(days=30)} sort:{order}-desc")
     runtime = universal.BY_NAME[language]
     markers = MARKERS.get(runtime, [])
     fields = [f'm{i}:object(expression:"HEAD:{path}") {{ __typename }}' for i, path in enumerate(markers)]
@@ -82,12 +82,16 @@ def search(client, language, today, options, cursor=None):
 
 def previous_page(log, scope):
     """Reuse a recent search only when unused results and cursors were saved together."""
-    for raw, in log.db.execute("""
-        SELECT expansion FROM runs WHERE id<? AND started>=unixepoch()-3600
+    for raw, status, config in log.db.execute("""
+        SELECT expansion,status,config FROM runs WHERE id<? AND started>=unixepoch()-3600
         ORDER BY id DESC LIMIT 20
     """, (log.run_id,)):
         saved = json.loads(raw)
         if saved.get("search_scope") == scope and "spare" in saved:
+            if status == "BLOCKED" and "cohort" in saved and saved.get("order", "stars") == "stars":
+                previous = json.loads(config)
+                if previous.get("fresh_repos") and len(saved["cohort"]) < previous["max_repos"]:
+                    return dict(saved, order="updated", cursors={}, empty_pages=0)
             return saved
     return {}
 
@@ -98,8 +102,10 @@ def replenish(root, log, client, excluded, limit, offline_exclusion):
     selected = universal.selected(options.runtime)
     languages = [name for name, key in universal.BY_NAME.items() if "/" not in name and key in selected]
     today = datetime.now(timezone.utc).date()
-    scope = [str(today), options.runtime, options.min_merges, options.days, "public-v1"]
+    scope = [str(today), options.runtime, options.min_merges, options.days, "public-v2"]
     prior = log.expansion if "pages" in log.expansion else previous_page(log, scope)
+    order = prior.get("order", "stars")
+    empty_pages = prior.get("empty_pages", 0)
     cursors = dict(prior.get("cursors", {}))
     accepted = list(log.expansion.get("fresh", []))
     spare = [r for r in prior.get("spare", []) if r.lower() not in excluded]
@@ -108,17 +114,25 @@ def replenish(root, log, client, excluded, limit, offline_exclusion):
     spare = spare[count:]
     known = excluded | {r.lower() for r in accepted + spare}
     if not log.expansion.get("pages"):
-        log.save_expansion(search_scope=scope, fresh=accepted, cursors=cursors, spare=spare, pages=0)
+        log.save_expansion(search_scope=scope, fresh=accepted, cursors=cursors, spare=spare, pages=0,
+                           order=order, empty_pages=empty_pages)
     for step in range(log.expansion.get("pages", 0), options.rounds * 3):
         if len(accepted) >= limit:
             break
+        # The same star-ranked projects recur after a search checkpoint expires.
+        # Cursors are specific to the query, so restart only when changing order.
+        if order == "stars" and empty_pages >= 2:
+            order, cursors, empty_pages = "updated", {}, 0
+            log.event("discovery", "Two pages without new projects. Searching by recent updates")
         groups = []
+        before = len(accepted)
         for language in languages:
             if language in cursors and not cursors[language]:
                 continue
-            log.event("discovery", f"Checking recent external merges · {language} · page {step+1}")
+            log.event("discovery", f"Checking recent external merges · {language} · {order} · page {step+1}")
             try:
-                ranked, cursors[language] = search(client, language, today, options, cursors.get(language))
+                ranked, cursors[language] = search(client, language, today, options, cursors.get(language),
+                                                   order=order)
             except find_repos.GitHubUnavailable:
                 raise
             except (OSError, KeyError, ValueError) as error:
@@ -131,7 +145,10 @@ def replenish(root, log, client, excluded, limit, offline_exclusion):
                 if name and name.lower() not in known:
                     (accepted if len(accepted) < limit else spare).append(name)
                     known.add(name.lower())
-        log.save_expansion(pages=step+1, cursors=cursors, fresh=accepted, spare=spare)
+        if groups:
+            empty_pages = empty_pages + 1 if len(accepted) == before else 0
+        log.save_expansion(pages=step+1, cursors=cursors, fresh=accepted, spare=spare,
+                           order=order, empty_pages=empty_pages)
         log.event("discovery", f"Found {len(accepted)}/{limit} new active repositories")
         if all(key in cursors and not cursors[key] for key in languages):
             break

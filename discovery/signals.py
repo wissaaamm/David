@@ -5,7 +5,7 @@ from pathlib import PurePosixPath
 import re
 import tokenize
 
-from discovery import leads, retrieval
+from discovery import leads, retrieval, test_signals
 from engineering import native, offline, plan, universal
 
 # A signal is an invitation to check a public contract, never proof of a defect.
@@ -54,6 +54,17 @@ def direct_test(index, calls, path, name):
     return hits[0] if len(hits) == 1 else ""
 
 
+def test_example(lines, line):
+    """Include the call's inputs and nearby assertions within the screening budget."""
+    parts = []
+    for text in lines[line-1:line+11]:
+        if parts and test_signals.HEADER.match(text):
+            break
+        if text.strip() and not retrieval.COMMENT.match(text):
+            parts.append(text.strip())
+    return "\n".join(parts)[:420]
+
+
 def boundaries(repo, sha, index, changed, calls=None):
     calls = test_calls(index) if calls is None else calls
     candidates = []
@@ -83,14 +94,17 @@ def boundaries(repo, sha, index, changed, calls=None):
                 invocation = re.compile(r"\b" + re.escape(name) + r"\s*\(")
                 if test not in examples:
                     examples[test] = retrieval.test_code(test, index.tests[test])
-                sample = next((x.strip() for x, code in zip(index.tests[test], examples[test])
-                               if invocation.search(code) and leads.declaration(code, test) != name), "")
+                test_line = next((i for i, code in enumerate(examples[test], 1)
+                                  if invocation.search(code) and leads.declaration(code, test) != name), 0)
+                sample = test_example(index.tests[test], test_line) if test_line else ""
+                if leads.SECURITY_ISSUE.search(sample):
+                    continue
                 rank = (rule == 1, not sample, path not in changed, pos - start, path, pos)
                 candidates.append((rank, leads.Lead(
                     repo, sha, "correctness", f"{name} · {probe}", path, pos+1, name,
-                    evidence=f"{line.strip()[:180]} | Existing test: {sample[:140] or test}",
-                    check=probe, excerpt=excerpt, match=dict(test=test, changed=path in changed,
-                                                        length_guard=rule == 1, direct_test=bool(sample)))))
+                    evidence=f"{line.strip()[:180]} | Existing test: {sample or test}",
+                    check=probe, excerpt=excerpt, match=dict(test=test, test_line=test_line,
+                        changed=path in changed, length_guard=rule == 1, direct_test=bool(sample)))))
                 if rule != 1:
                     break
     seen = set()

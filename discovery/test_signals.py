@@ -70,6 +70,10 @@ def gaps(repo, sha, index, changed):
         if not runtime:
             continue
         for start, title, body, key, pattern, description in examples(lines):
+            # A negative coordinate can belong to a different argument than
+            # the positive scale or duration in the same test.
+            if key == "negative" and any(re.search(r"(?:^|[(:,={\[])\s*-\s*\d", s) for s in body):
+                continue
             for line in body:
                 for call in retrieval.CALL.finditer(line):
                     name = call[1]

@@ -14,6 +14,14 @@ from orchestration import benchmark
 from orchestration.state import BudgetStop
 
 
+SCREENING_PROMPT = shortlist.PROMPT + """
+For each correctness lead compare a concrete input, the current behavior and the project requirement.
+INVESTIGATE a reachable discrepancy with a plausible failing regression. Use UNCERTAIN when one
+specific missing fact could establish a discrepancy and say how to check it. PASS_OVER routine
+guards, missing coverage alone, and cases where the supplied assertions support the behavior.
+Check that a named edge case belongs to this argument and call rather than setup in the same test."""
+
+
 def candidates(root, github, log, exclude):
     config = log.args
     if "cohort" in log.expansion:
@@ -133,7 +141,7 @@ def review_batch(log, rows, model):
         if len(batch) == shortlist.MAX_LEADS:
             break
         card = shortlist.card(row, len(cards))
-        size = len(format_prompt(shortlist.PROMPT, {"leads": cards+[card]}).encode())
+        size = len(format_prompt(SCREENING_PROMPT, {"leads": cards+[card]}).encode())
         if size <= shortlist.MAX_BYTES:
             cards.append(card)
             batch.append(row)
@@ -141,7 +149,7 @@ def review_batch(log, rows, model):
         return False
     fingerprint = ":".join(shortlist.fingerprint(row, model) for row in batch)
     log.event("screening", f"Reviewing {len(cards)} leads from {len({r['repo'] for r in batch})} projects")
-    answer = benchmark.ask(log, model, "evaluation", fingerprint, shortlist.PROMPT,
+    answer = benchmark.ask(log, model, "evaluation", fingerprint, SCREENING_PROMPT,
                            {"leads": cards}, shortlist.SCHEMA)
     results = {r["id"]: r for r in answer["reviews"]}
     if len(results) != len(answer["reviews"]) or not results.keys() <= {c["id"] for c in cards}:

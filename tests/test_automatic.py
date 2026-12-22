@@ -13,6 +13,35 @@ from tests.test_benchmark import lead, options
 
 
 class AutomaticTests(TestCase):
+    def test_short_star_search_restarts_with_recent_updates_on_next_run(self):
+        with TemporaryDirectory() as temp, state(Path(temp)/"sample.db") as db:
+            scope = ["today", "auto", 10, 90, "public-v1"]
+            saved = dict(search_scope=scope, spare=[], cursors={"python":"stale"},
+                         fresh=["Org/Only"], cohort=["Org/Only"])
+            db.execute("INSERT INTO runs(config,status,expansion) VALUES (?,?,?)",
+                       (json.dumps(dict(fresh_repos=True, max_repos=10)), "BLOCKED", json.dumps(saved)))
+            prior = pool.previous_page(Mock(db=db, run_id=2), scope)
+            self.assertEqual(prior["order"], "updated")
+            self.assertFalse(prior["cursors"])
+            self.assertFalse(pool.previous_page(Mock(db=db, run_id=2), ["different"]))
+
+    def test_repeated_known_pages_switch_order_without_reusing_wrong_cursor(self):
+        with TemporaryDirectory() as temp, state(Path(temp)/"sample.db") as db:
+            args = Mock(runtime="go", days=90, min_merges=10, rounds=1)
+            log = Mock(db=db, run_id=1, args=args, expansion={})
+            log.save_expansion.side_effect = lambda **values: log.expansion.update(values)
+            def page(client, language, today, options, cursor=None, *, order="stars"):
+                if order == "updated":
+                    self.assertIsNone(cursor)
+                    return [(5, "Org/Fresh", {})], "new"
+                return [(5, "Org/Known", {})], "first" if cursor is None else "next"
+            with patch.object(pool, "search", side_effect=page) as search:
+                names = pool.replenish(Path(temp), log, Mock(), {"org/known"}, 1, lambda _: "")
+            self.assertEqual(names, ["Org/Fresh"])
+            self.assertEqual(search.call_count, 3)
+            self.assertEqual(log.expansion["order"], "updated")
+            self.assertEqual(log.expansion["cursors"], {"go": "new"})
+
     def test_merges_require_different_outside_authors(self):
         prs = [dict(author=dict(login=str(i), __typename="User"), authorAssociation="MEMBER",
                     mergedAt="2026-11-20") for i in range(10)]

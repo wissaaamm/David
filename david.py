@@ -112,6 +112,33 @@ def eligibility(github, repo, number):
     return availability(github.issue(repo, number))
 
 
+def external_go_requirements(module):
+    """Only a matching in-tree replacement can satisfy an unvendored requirement."""
+    required, local = set(), {}
+    block = ""
+    for line in module.splitlines():
+        fields = line.partition("//")[0].split()
+        if not fields:
+            continue
+        if fields == [")"]:
+            block = ""
+            continue
+        kind = block or fields.pop(0)
+        if fields == ["("]:
+            block = kind
+            continue
+        if kind == "require":
+            if len(fields) != 2:
+                return True
+            required.add(tuple(fields))
+        elif kind == "replace" and len(fields) in (3, 4) and fields[-2] == "=>":
+            target = fields[-1].strip('"')
+            local[tuple(fields[:-2])] = (target == "." or target.startswith("./")) and ".." not in target.split("/")
+        elif kind == "replace" and len(fields) in (4, 5) and fields[-3] == "=>":
+            local[tuple(fields[:-3])] = False  # A versioned replacement still needs a download.
+    return any(not local.get((name, version), local.get((name,), False)) for name, version in required)
+
+
 def offline_exclusion(metadata):
     """Do not spend model quota where the offline handoff already rules out a project."""
     from discovery.opportunities import LICENSE, MAX_REPO_KIB
@@ -122,8 +149,7 @@ def offline_exclusion(metadata):
         return "License needs manual review"
     if (metadata.get("primaryLanguage") or {}).get("name") == "Go":
         module = (metadata.get("goMod") or {}).get("text") or ""
-        if (not metadata.get("vendorModules") and re.search(r"(?m)^\s*require\s", module)
-                and not re.search(r"(?m)^\s*replace\s", module)):
+        if not metadata.get("vendorModules") and external_go_requirements(module):
             return "Go module dependencies are not vendored for offline tests"
     return ""
 
@@ -356,8 +382,9 @@ def check_target_images(config):
     """Check that a runnable image is available before spending evaluation quota."""
     if os.name == "nt":
         from engineering import offline
-        if not all(offline.available(name) for name in sorted(offline_runtimes.selected(config.runtime))):
-            raise RuntimeError("A selected universal runner environment is unavailable")
+        for name in sorted(offline_runtimes.selected(config.runtime)):
+            if reason := offline.preflight_error(name):
+                raise RuntimeError(f"Universal runner ({name}): {reason}")
         return
     runtimes = plan.AUTOMATIC_RUNTIMES if config.runtime == "auto" else (config.runtime,)
     for runtime in runtimes:

@@ -11,6 +11,18 @@ from tests.test_benchmark import lead, options
 
 
 class TestSignals(TestCase):
+    def test_negative_case_in_another_argument_does_not_implicate_setup_calls(self):
+        def sample(origin):
+            return self.gaps("view.cpp", "test_view.cpp", "TEST(View, NegativeOrigin) {",
+                             ["view.setScale(2);", f"view.setBounds({origin}, 0);", "EXPECT_TRUE(view.visible());"],
+                             "void setScale(double scale) {")
+        self.assertFalse(sample("-960"))
+        self.assertFalse(self.gaps("drag.js", "test_drag.js", 'test("negative coordinates", () => {',
+                                   ["location({ x: -1000 });", 'assert.equal(duration(600, "fast"), 80);'],
+                                   "function duration(distance, speed) {"))
+        self.assertTrue(self.gaps("math.py", "test_math.py", "def test_negative():",
+                                  ["assert adjust(2) == 3"], "def adjust(x):"))
+
     def gaps(self, path, test, title, body, declaration, extra=None):
         files = {path: [declaration], **(extra or {})}
         idx = retrieval.Index(files, {test: [title, *body]},

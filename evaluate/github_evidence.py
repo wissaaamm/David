@@ -3,6 +3,7 @@
 import base64
 import json
 import re
+from urllib.error import HTTPError
 from urllib.parse import unquote, urlsplit
 
 
@@ -112,8 +113,21 @@ class GitHubEvidence:
             or not all(re.fullmatch(r"[\w. -]+", part) for part in pieces)
         ):
             raise ValueError("GitHub returned an unexpected contribution guide path")
-        # GitHub can return a guide inherited from an organization's .github repo.
-        content = self.client.get(url.path)
+        try:
+            content = self.client.get(url.path)
+        except OSError as exc:
+            # An inherited guide can have the project's API URL but the
+            # organization's HTML URL. Only follow that exact file on a 404.
+            owner = pieces[0]
+            guide_path = "/".join(pieces[3:])
+            inherited = re.fullmatch(
+                rf"https://github\.com/{re.escape(owner)}/\.github/blob/([\w.-]+)/{re.escape(guide_path)}",
+                unquote(guide.get("html_url") or ""))
+            if (not isinstance(exc.__cause__, HTTPError) or exc.__cause__.code != 404
+                    or "/".join(pieces[:2]).casefold() != name.casefold()
+                    or not inherited or inherited[1] in (".", "..")):
+                raise
+            content = self.client.get(f"/repos/{owner}/.github/contents/{guide_path}", ref=inherited[1])
         if content.get("encoding") != "base64":
             raise ValueError("GitHub did not return a readable contribution guide")
         return base64.b64decode(content["content"]).decode("utf-8", "replace")

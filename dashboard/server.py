@@ -19,7 +19,7 @@ import uvicorn
 
 import david
 from dashboard import actions, data
-from discovery.find_repos import exclusive_update
+from discovery.find_repos import exclusive_update, github_login
 from engineering import agent, offline, postgres, sandbox
 from engineering.providers import select_model
 from orchestration.runs import Options
@@ -42,8 +42,11 @@ def succeeds(*command):
 
 def environment(root, options):
     checks = {}
-    checks["GitHub"] = bool(os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
-                            or succeeds("gh", "auth", "status", "--hostname", "github.com"))
+    try:
+        checks["GitHub"] = bool(os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+                                or github_login("gh"))
+    except OSError:
+        checks["GitHub CLI or connection"] = False
     checks["Git"] = bool(shutil.which("git"))
     checks["Codex login"] = succeeds("codex", "login", "status")
     catalog = data.catalog()
@@ -52,8 +55,12 @@ def environment(root, options):
         checks[role.capitalize() + " model"] = bool(name and (not catalog["models"] or name in catalog["models"]))
     if UNIVERSAL:
         runtimes = david.offline_runtimes.selected(options.runtime)
-        images = {name: offline.available(name) for name in sorted(runtimes)}
-        checks.update({f"Universal runner · {name}": ok for name, ok in images.items()})
+        images = {}
+        for name in sorted(runtimes):
+            reason = offline.preflight_error(name)
+            images[name] = not reason
+            label = f"Universal runner · {name}"
+            checks[f"{label} · {reason}" if reason else label] = not reason
     else:
         try:
             tags = subprocess.check_output(["docker", "image", "ls", "--format", "{{.Repository}}:{{.Tag}}"],

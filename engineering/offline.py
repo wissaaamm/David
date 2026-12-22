@@ -51,6 +51,10 @@ def staging_root():
 
 
 def available(runtime="python"):
+    return not preflight_error(runtime)
+
+
+def preflight_error(runtime):
     """Exercise the required toolchain without executing project files or installing dependencies."""
     global PYTHON_MODULES
     probe = command(runtime, probe=True)
@@ -61,14 +65,24 @@ def available(runtime="python"):
             result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", probe],
                                     cwd=folder, capture_output=True, timeout=45)
             lines = result.stdout.splitlines()
-            if result.returncode or f"Image: {universal.IMAGES[runtime]}".encode() not in lines:
-                return False
+            if result.returncode:
+                # Show only known runner diagnostics. Raw PowerShell errors include host paths.
+                error = result.stderr or b""
+                if b"Docker Engine is unavailable" in error:
+                    return "Docker Engine is unavailable. Start Docker Desktop."
+                if b"Required Docker image is missing" in error:
+                    return f"Missing Docker image {universal.IMAGES[runtime]}"
+                return f"Universal runner probe failed (exit {result.returncode})"
+            if f"Image: {universal.IMAGES[runtime]}".encode() not in lines:
+                return f"Runner did not confirm {universal.IMAGES[runtime]}"
             if runtime == "python":
                 raw = next((line.split(b" ", 1)[1] for line in lines if line.startswith(b"DAVID_MODULES ")), None)
                 PYTHON_MODULES = frozenset(json.loads(raw)) if raw else None
-            return True
+            return ""
+    except subprocess.TimeoutExpired:
+        return "Universal runner preflight timed out"
     except (OSError, ValueError, subprocess.SubprocessError):
-        return False
+        return "Unable to stage or run the universal runner probe"
 
 
 def invoke(directory, timeout):

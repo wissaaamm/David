@@ -10,6 +10,27 @@ from tests.test_retrieval import report, search
 
 
 class ScreeningTests(TestCase):
+    def test_screening_includes_multiline_arguments_and_assertions(self):
+        path, test = "view.js", "test_view.js"
+        lines = ["function hasChoices(values) {", "  if (values.length < 2) return false;", "}"]
+        sample = ["const result = hasChoices([", "  'red', 'blue',", "]);",
+                  "assert.equal(result, true);", "assert.equal(hasChoices(['red']), false);",
+                  "test('unrelated', () => {", "  assert.ok(other());"]
+        idx = retrieval.Index({path: lines}, {test: sample}, {path: retrieval.definitions(path, lines)}, False)
+        item, = signals.boundaries(REPO, SHA, idx, set())
+        self.assertIn("'red', 'blue'", item.evidence)
+        self.assertIn("hasChoices(['red']), false", item.evidence)
+        self.assertNotIn("unrelated", item.evidence)
+        self.assertLess(len(item.evidence), 640)
+
+    def test_evidence_centers_on_assertions_instead_of_import(self):
+        path, test = "parser.py", "test_parser.py"
+        lines = ["def split_name(parts):", "    if len(parts) < 2:", "        return None"]
+        sample = ["from parser import split_name"] + [""] * 90 + ["assert split_name([]) is None"]
+        idx = retrieval.Index({path: lines}, {test: sample}, {path: retrieval.definitions(path, lines)}, False)
+        item, = signals.boundaries(REPO, SHA, idx, set())
+        self.assertEqual(item.match.get("test_line"), 92)
+
     def test_import_path_is_not_a_diagnostic_literal(self):
         files = {"package.go": 'func packageName(pkg string) bool {\n return pkg == "go.example.org/codec/v3"\n}',
                  "number.go": "func resolve(value string) {}"}

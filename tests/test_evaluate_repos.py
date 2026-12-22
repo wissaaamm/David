@@ -1,5 +1,6 @@
 import sqlite3
 import unittest
+from urllib.error import HTTPError
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -42,6 +43,28 @@ def source():
 
 
 class InspectionTests(unittest.TestCase):
+    def test_inherited_guide_when_github_reports_a_missing_project_path(self):
+        client = Mock()
+        api = "https://api.github.com/repos/org/tool/contents/CONTRIBUTING.md"
+        html = "https://github.com/org/.github/blob/main/CONTRIBUTING.md"
+        guide = dict(url=api, html_url=html)
+        profile = dict(files=dict(contributing=guide))
+        missing = OSError("missing")
+        missing.__cause__ = HTTPError(api, 404, "Not Found", {}, None)
+        client.get.side_effect = [profile, missing, dict(encoding="base64", content="Z3VpZGU=")]
+        self.assertEqual(GitHubEvidence(client).contribution_guide(REPO), "guide")
+        client.get.assert_called_with("/repos/org/.github/contents/CONTRIBUTING.md", ref="main")
+        for link, error in ((html.replace("org/", "other/"), missing),
+                            (html.replace("github.com", "example.org"), missing),
+                            (html.replace("CONTRIBUTING.md", "README.md"), missing),
+                            (html, OSError("rate limited"))):
+            guide["html_url"] = link
+            client.get.reset_mock()
+            client.get.side_effect = [profile, error]
+            with self.assertRaises(OSError):
+                GitHubEvidence(client).contribution_guide(REPO)
+            self.assertEqual(client.get.call_count, 2)
+
     def test_unlabeled_reports_share_a_bounded_deduplicated_queue(self):
         github = GitHubEvidence(Mock())
 
