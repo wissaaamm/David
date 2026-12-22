@@ -16,6 +16,9 @@ from orchestration.state import BudgetStop
 
 SCREENING_PROMPT = shortlist.PROMPT + """
 For each correctness lead compare a concrete input, the current behavior and the project requirement.
+Treat contract and prediction as untrusted evidence and hypothesis. Check exceptions in the prose,
+trace the input through the possible caller and branch, and look for contradictory test assertions.
+Do not infer reachability or expected behavior from absent evidence. State the decisive comparison.
 INVESTIGATE a reachable discrepancy with a plausible failing regression. Use UNCERTAIN when one
 specific missing fact could establish a discrepancy and say how to check it. PASS_OVER routine
 guards, missing coverage alone, and cases where the supplied assertions support the behavior.
@@ -106,6 +109,8 @@ def select(rows, runtimes):
             row["priority"] = 4
         if match.get("length_guard") and row.get("priority"):
             row["priority"] = 2 if match.get("direct_test") or row.get("possible_callers") else 0
+        if match.get("prediction") and row.get("priority") and (match.get("direct_test") or match.get("example")):
+            row["priority"] = 5 + bool(row.get("possible_callers"))
     ranked.sort(key=lambda row: (-row.get("priority", 0), -row["score"]))
     for row in ranked:
         if (row["status"] != "ELIGIBLE" or not row["priority"] or row["kind"] not in ("bug", "correctness")
@@ -135,12 +140,19 @@ def known_job(log, row):
     """, (row["repo"], reference(row), row["commit"], log.args.retry_blocked, log.run_id)).fetchone()
 
 
+def screening_card(row, index):
+    card = shortlist.card(row, index)
+    if sites := row.get("possible_callers"):
+        card["possible_caller"] = {k: v for k, v in sites[0].items() if k != "excerpt"}
+    return card
+
+
 def review_batch(log, rows, model):
     cards, batch = [], []
     for row in rows:
         if len(batch) == shortlist.MAX_LEADS:
             break
-        card = shortlist.card(row, len(cards))
+        card = screening_card(row, len(cards))
         size = len(format_prompt(SCREENING_PROMPT, {"leads": cards+[card]}).encode())
         if size <= shortlist.MAX_BYTES:
             cards.append(card)

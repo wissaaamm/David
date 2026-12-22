@@ -29,7 +29,8 @@ COST = re.compile(r"\b([sS]plit|[jJ]oin|compile|MustCompile|toArray|to_vec|clone
 SYMBOL = re.compile(
     r"^\s*(?:(?:export|default|public|protected|private|static|async|pub)\s+)*"
     r"(?:(?:def|function|fn|func)\s+(?:\([^)]*\)\s*)?(\w+)\s*(?:\(|<|\[)|"
-    r"(?:const|let|var)\s+(\w+)\s*=\s*[^;]*=>|"
+    r"(?:const|let|var)\s+(\w+)\s*=\s*(?:async\s+)?(?:<[^;>]*>\s*)?"
+    r"(?:\w+|\([^;]*\)(?:\s*:\s*[^;=]+)?)\s*=>|"
     r"(?:[\w:<>,*&\[\]]+\s+)*(\w+)\s*\([^;{}]*\)\s*(?:const\s*)?\{)")
 GENERIC = {"start", "stop", "reset", "get", "set", "run", "close", "open", "init", "main",
            "create", "update", "read", "write", "mode", "process", "handle", "new", "build", "parse"}

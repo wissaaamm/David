@@ -23,12 +23,14 @@ COMMENT = re.compile(r"^\s*(?://|#|/\*|\*)")
 GO_NON_CODE = re.compile(r"""//[^\n]*|/\*[\s\S]*?(?:\*/|\Z)|\x60[^\x60]*(?:\x60|\Z)|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'""")
 
 
+PY_NON_CODE = re.compile(r"""#[^\n]*|"{3}[\s\S]*?(?:"{3}|\Z)|'{3}[\s\S]*?(?:'{3}|\Z)|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'""")
+
+
 def test_code(path, lines):
-    """Preserve line numbers when ignoring embedded programs in Go test data."""
-    if path.endswith(".go"):
-        text = GO_NON_CODE.sub(lambda m: " " + "\n" * m[0].count("\n"), "\n".join(lines))
-        return text.split("\n")
-    return ["" if COMMENT.match(line) else line for line in lines]
+    """Mask strings and comments for call lookup only. Retain the original line numbers."""
+    pattern = PY_NON_CODE if path.endswith(".py") else GO_NON_CODE
+    text = pattern.sub(lambda m: " " + "\n" * m[0].count("\n"), "\n".join(lines))
+    return text.split("\n")
 
 
 class DiscoverySource(BareSource):
@@ -118,7 +120,7 @@ def definitions(path, lines):
 
 def symbols(files, repo, commit, cache):
     # One replaceable metadata file per repository. No serialized executable objects or source bodies.
-    key = hashlib.sha256(json.dumps([1, commit, sorted(files)]).encode()).hexdigest()
+    key = hashlib.sha256(json.dumps([2, commit, sorted(files)]).encode()).hexdigest()
     if cache is not None:
         path = cache / (hashlib.sha256(repo.casefold().encode()).hexdigest() + ".json")
         try:
@@ -279,7 +281,7 @@ class Index:
             return (leads.EXTENSIONS[other.suffix] == leads.EXTENSIONS[src.suffix] and
                     (src.suffix != ".go" or src.parent == other.parent))
 
-        calls = set(CALL.findall("\n".join(self.files[path][start:end]))) - {name}
+        calls = set(CALL.findall("\n".join(test_code(path, self.files[path][start:end])))) - {name}
         callees = []
         for call in sorted(calls):
             targets = [(p, i) for p, i, _ in self.by_name.get(call, []) if compatible(p)]
@@ -292,8 +294,11 @@ class Index:
             for p, items in self.defs.items():
                 if not compatible(p):
                     continue
+                if not any(name in line for line in self.files[p]):
+                    continue
+                code = test_code(p, self.files[p])
                 for a, b, caller in items:
-                    if caller != name and any(pattern.search(line) for line in self.files[p][a:b]):
+                    if caller != name and any(pattern.search(line) for line in code[a:b]):
                         callers.append(f"{caller} {p}:{a+1}")
                         if len(callers) == 2:
                             break

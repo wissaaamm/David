@@ -159,6 +159,8 @@ David checks recent external merges and the repository's license, contribution p
 
 David also checks tests for missing boundary cases. For example, a test named for a trailing comma might pass a well-formed object. A name mismatch is only a lead. The investigator must show that a public call violates an established requirement.
 
+Automatic screening compares function documentation and named README or API references with the implementation, possible callers and nearby test assertions at the same commit. It can propose a new boundary or error-handling check even without an issue. These matches are lexical. The investigator checks exceptions, caller validation and conflicting tests before spending an engineering attempt. An apparent discrepancy still needs a failing regression.
+
 After the initial assessment David can make up to two follow-ups per lead. It can request a literal search of source, callers, tests or documentation at the same revision. It can also propose a controlled experiment. The controller runs a valid input first and then checks for the predicted regression failure. Only the regression enters the patch. Verification replays it and compares existing tests on both revisions before independent review.
 
 David stops a disproved lead, defers inconclusive evidence and records unavailable dependencies as blocked. The journal preserves model responses and usage. Evidence requests share a 40,000 reported-token threshold per lead with the initial diagnosis. Before asking for another assessment David reserves three sessions and 45,000 tokens for regression, implementation and review. A controlled experiment replaces the regression drafting session.

@@ -156,12 +156,14 @@ def collect(repo, github, *, source_factory=retrieval.DiscoverySource, cache_dir
             found.append(focused)
 
         if automatic:
+            from discovery import contracts
             from discovery.test_signals import gaps
             from discovery.signals import boundaries, caller_evidence, offline_test, test_calls
             found = [f for f in found if f.kind in ("bug", "correctness")]
             calls = test_calls(index)
             found.extend(gaps(repo, source.commit, index, changed))
             found.extend(boundaries(repo, source.commit, index, changed, calls))
+            contracts.compare(source, repo, index, changed, calls, found)
             for lead in found:
                 if not lead.hold and lead.path:
                     lead.hold = offline_test(lead, source, index, tests, calls)

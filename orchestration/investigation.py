@@ -13,6 +13,9 @@ DECISION = object_schema(decision=choices("READ", "PROBE", "READY", "PASS", "DEF
                          question=TEXT, scope=choices("source", "tests", "docs", "callers", ""),
                          query=TEXT, path=TEXT)
 PROMPT = """Trace a concrete public call. Identify the project requirement and relevant prior work.
+Check the documented scope against actual caller inputs, implementation branches and test assertions.
+Refute the prediction if callers normalize that input or the examples establish another contract.
+Use READ for missing decisive evidence. A comment by itself is insufficient to justify a change.
 For an uncertain assessment, use the expanded source and tests to resolve the specific gap.
 Compare merged changes with the current implementation. If the same behavior is already covered,
 PASS. If you cannot establish a distinct outstanding defect, DEFER before proposing a test.

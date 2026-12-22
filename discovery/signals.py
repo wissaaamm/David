@@ -188,15 +188,19 @@ def caller_evidence(index, lead):
         if not compatible(path):
             continue
         lines = index.files[path]
+        if not any(symbol in line for line in lines):
+            continue
+        code = retrieval.test_code(path, lines)
         for start, end, caller in index.defs[path]:
             if caller == symbol:
                 continue
             for pos in range(start, end):
-                if retrieval.COMMENT.match(lines[pos]) or not pattern.search(lines[pos]):
+                if not pattern.search(code[pos]):
                     continue
                 context = "\n".join(lines[max(start, pos-3):min(end, pos+4)])
                 if not leads.SECURITY_ISSUE.search(context):
-                    result.append(dict(path=path, line=pos+1, caller=caller, excerpt=context[:1000]))
+                    result.append(dict(path=path, line=pos+1, caller=caller, call=lines[pos].strip()[:240],
+                                       excerpt=context[:1000]))
                 if len(result) == 2:
                     return result
                 break
