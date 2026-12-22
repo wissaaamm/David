@@ -139,6 +139,20 @@ def missing_imports(index, paths, files, modules):
     return sorted(missing)
 
 
+def unsupported_python(index, paths):
+    """The pinned 3.13 image rejects unparenthesized exception lists before collection."""
+    if universal.IMAGES["python"] != "opensource-python:3.13":
+        return ""
+    for path in paths:
+        lines = index.files.get(path) or index.tests.get(path) or []
+        if not any("except" in line and "," in line for line in lines):
+            continue
+        for n, line in enumerate(retrieval.test_code(path, lines), 1):
+            if re.match(r"^\s*except\*?\s+[\w.]+(?:\s*,\s*[\w.]+)+\s*:", line):
+                return f"Python 3.13 requires parentheses around multiple exceptions ({path}:{n})"
+    return ""
+
+
 def offline_test(lead, source, index, tests, calls):
     """Reject incompatible test layouts before a model sees the candidate."""
     test = ((lead.match or {}).get("test") or direct_test(index, calls, lead.path, lead.symbol)
@@ -152,6 +166,8 @@ def offline_test(lead, source, index, tests, calls):
         if runtime == "python":
             # Pytest loads configuration along the test's parent chain before collection.
             configs = [str(parent / "conftest.py") for parent in PurePosixPath(test).parents]
+            if reason := unsupported_python(index, (lead.path, test, *configs)):
+                return reason
             missing = missing_imports(index, (lead.path, test, *configs), source.files, offline.PYTHON_MODULES)
             if missing:
                 return "Missing offline Python modules: " + ", ".join(missing[:5])

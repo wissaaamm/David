@@ -7,7 +7,7 @@ import json
 import sqlite3
 import subprocess
 
-from discovery import find_repos, leads, opportunities, pool, shortlist
+from discovery import experiments, find_repos, leads, opportunities, pool, shortlist
 from engineering import universal
 from evaluate.inspection import format_prompt
 from orchestration import benchmark
@@ -109,6 +109,8 @@ def select(rows, runtimes):
             row["priority"] = 4
         if match.get("length_guard") and row.get("priority"):
             row["priority"] = 2 if match.get("direct_test") or row.get("possible_callers") else 0
+        if match.get("requirement") and row.get("priority"):
+            row["priority"] = 4
         if match.get("prediction") and row.get("priority") and (match.get("direct_test") or match.get("example")):
             row["priority"] = 5 + bool(row.get("possible_callers"))
     ranked.sort(key=lambda row: (-row.get("priority", 0), -row["score"]))
@@ -142,27 +144,41 @@ def known_job(log, row):
 
 def screening_card(row, index):
     card = shortlist.card(row, index)
+    if rules := experiments.rules(row):
+        card["experiment_rules"] = rules
     if sites := row.get("possible_callers"):
         card["possible_caller"] = {k: v for k, v in sites[0].items() if k != "excerpt"}
     return card
 
 
 def review_batch(log, rows, model):
+    for row in rows:
+        if pair := experiments.literal_pair(row):
+            row["assessment"] = dict(verdict="EXPERIMENT", experiment=pair,
+                                     rationale="Compiled a literal control and an empty-input contract check")
+            with log.db:
+                log.db.execute("UPDATE run_leads SET assessment=? WHERE run=? AND key=?",
+                               (json.dumps(row["assessment"]), log.run_id, row["key"]))
+            return True
     cards, batch = [], []
+    prompt = SCREENING_PROMPT
     for row in rows:
         if len(batch) == shortlist.MAX_LEADS:
             break
         card = screening_card(row, len(cards))
-        size = len(format_prompt(SCREENING_PROMPT, {"leads": cards+[card]}).encode())
+        candidate = SCREENING_PROMPT + experiments.PROMPT if "experiment_rules" in card else prompt
+        size = len(format_prompt(candidate, {"leads": cards+[card]}).encode())
         if size <= shortlist.MAX_BYTES:
+            prompt = candidate
             cards.append(card)
             batch.append(row)
     if not batch:
         return False
     fingerprint = ":".join(shortlist.fingerprint(row, model) for row in batch)
     log.event("screening", f"Reviewing {len(cards)} leads from {len({r['repo'] for r in batch})} projects")
-    answer = benchmark.ask(log, model, "evaluation", fingerprint, SCREENING_PROMPT,
-                           {"leads": cards}, shortlist.SCHEMA)
+    schema = experiments.SCHEMA if prompt != SCREENING_PROMPT else shortlist.SCHEMA
+    answer = benchmark.ask(log, model, "evaluation", fingerprint, prompt, {"leads": cards}, schema)
+    pairs = answer.get("experiments", [])
     results = {r["id"]: r for r in answer["reviews"]}
     if len(results) != len(answer["reviews"]) or not results.keys() <= {c["id"] for c in cards}:
         raise ValueError("Invalid opportunity review identifiers")
@@ -171,6 +187,12 @@ def review_batch(log, rows, model):
         for i, row in enumerate(batch):
             verdict = results.get(str(i), dict(verdict="UNCERTAIN", rationale="Missing model assessment"))
             row["assessment"] = {k:v[:300] for k,v in verdict.items() if k != "id"}
+            if verdict["verdict"] == "EXPERIMENT":
+                proposed = [experiments.prepare(row, p) for p in pairs if p["id"] == str(i)]
+                if len(proposed) == 1 and experiments.valid(row, proposed[0]):
+                    row["assessment"]["experiment"] = proposed[0]
+                else:
+                    row["assessment"] = dict(verdict="PASS_OVER", rationale="Invalid or ungrounded experiment")
             log.db.execute("UPDATE run_leads SET assessment=? WHERE run=? AND key=?",
                            (json.dumps(row["assessment"]), log.run_id, row["key"]))
     return True
@@ -184,7 +206,9 @@ def ready(rows):
             continue
         review = row.get("assessment", {})
         match = row.get("match") or {}
-        if review.get("verdict") == "INVESTIGATE":
+        if review.get("verdict") == "EXPERIMENT" and review.get("experiment"):
+            chosen.append(row)
+        elif review.get("verdict") == "INVESTIGATE":
             chosen.append(row)
         elif (review.get("verdict") == "UNCERTAIN" and row["excerpt"] and match.get("test")
               and (match.get("direct_test") or match.get("confidence") == "high")

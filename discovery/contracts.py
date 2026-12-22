@@ -2,12 +2,12 @@
 from collections import defaultdict
 import re
 
-from discovery import leads, retrieval, signals
+from discovery import experiments, leads, retrieval, signals
 
 
 CLAIM = re.compile(r"\b(?:returns?|raises?|throws?|panics?|fails?|must|never|always|"
                    r"accepts?|rejects?|ignores?|defaults?|disables?|prevents?|skips?|means?|allows?|"
-                   r"at most|at least|greater than|less than|nullopt|maximum|minimum)\b|→|=>", re.I)
+                   r"at most|at least|greater than|less than|nullopt|maximum|minimum|preserves?)\b|→|=>|>>>", re.I)
 # Whitespace before a parenthesis is common in prose such as "entity name (optional)".
 REFERENCE = re.compile(r"\b([A-Za-z_]\w{3,})\(|\x60(?:\w+[.:])*(\w{4,})\x60")
 LIMIT = re.compile(r"\b(\w+)\s+(?:(?:must|should)\s+be\s+|is\s+)?"
@@ -183,7 +183,15 @@ def compare(source, repo, index, changed, calls, found):
             if leads.SECURITY_ISSUE.search(path + " " + excerpt):
                 continue
         if not items and not conflict:
-            continue
+            if name.startswith("_"):
+                continue
+            pos = experiments.focus(claim["text"], lines, start, end)
+            if pos is None:
+                continue
+            excerpt = retrieval.excerpt(lines, start, end, pos)
+            if leads.SECURITY_ISSUE.search(path + " " + excerpt):
+                continue
+            info["requirement"] = True
         test = signals.direct_test(index, calls, path, name)
         if test:
             if test not in examples:
@@ -196,14 +204,25 @@ def compare(source, repo, index, changed, calls, found):
                 item.line = pos+1
                 item.excerpt = excerpt
                 item.check = info["prediction"]
-            if "example" in extra and extra["example"]["text"] in item.evidence:
+            if not conflict and "example" in extra and extra["example"]["text"] in item.evidence:
                 del extra["example"]
             item.match = {**(item.match or {}), **extra}
-        if items or not conflict or "example" not in info:
+        if items or "example" not in info:
             continue
+        info["test_context"] = test_context(test, index.tests[test], name)
         additions.append(leads.Lead(
             repo, source.commit, "correctness", f"{name} · Check documented behavior", path, pos+1, name,
-            evidence="\n".join(lines[pos:pos+2]), check=info["prediction"], excerpt=excerpt,
+            evidence="\n".join(lines[pos:pos+2]),
+            check=info.get("prediction", "Derive a boundary input and a valid control from the documented rule."),
+            excerpt=excerpt,
             match=dict(test=test, test_line=info["example"]["line"], direct_test=True,
                        changed=path in changed, **info)))
-    found.extend(sorted(additions, key=lambda x: (x.path not in changed, x.path, x.line))[:3])
+    found.extend(sorted(additions, key=lambda x: (not x.match.get("prediction"), x.path not in changed,
+                                                  x.path, x.line))[:3])
+
+
+def test_context(path, lines, name):
+    """Give the test writer a bounded import or package hint from the matching test."""
+    hints = [s.strip() for s in lines[:100] if re.match(r"\s*(?:from |import |package |use |#include |.*require\()", s)
+             and not leads.SECURITY_ISSUE.search(s)]
+    return "\n".join(sorted(hints, key=lambda s: name not in s))[:360]

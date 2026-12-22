@@ -145,9 +145,23 @@ def run_job(root, directory, github, row, model, journal, job, *, dashboard=Fals
             def decide(phase, step, prompt, data, schema):
                 return ask(journal, model, phase, step, prompt, data, schema)
 
-            return investigation.assess(source, row, context, journal, decide)
+            def confirm():
+                return investigation.assess(source, row, context, journal, decide)
+
+            pair = row["assessment"].get("experiment")
+            if pair and dashboard:
+                # Keep the pinned snapshot alive for investigation only if the prediction holds.
+                journal.event("probe", "Documented requirement · " + pair["quote"][:200])
+                diagnosis = dict(decision="PROBE", requirement=pair["quote"])
+                offline_engineer.run(directory, row, context, diagnosis, request, journal, job,
+                                     journal.args.review_model, dashboard=True, effort=journal.args.review_effort,
+                                     experiment=pair, confirm=confirm)
+                return None
+            return confirm()
 
         context, diagnosis = investigate(root, github, row, model, assess=assess)
+        if diagnosis is None:
+            return
     else:
         context = investigate(root, github, row, model)
         diagnosis = request("investigation", INVESTIGATE, context, DIAGNOSIS)

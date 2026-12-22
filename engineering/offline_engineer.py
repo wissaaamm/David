@@ -34,7 +34,8 @@ def replacement(original, edit):
     return original.replace(before, after, 1)
 
 
-def run(parent, row, context, diagnosis, request, journal, job, model, *, dashboard=False, effort='medium'):
+def run(parent, row, context, diagnosis, request, journal, job, model, *, dashboard=False, effort='medium',
+        experiment=None, confirm=None):
     repo, commit = row["repo"], row["commit"]
     runtime = universal.runtime_for(row)
     if not runtime:
@@ -64,8 +65,15 @@ def run(parent, row, context, diagnosis, request, journal, job, model, *, dashbo
                           existing_test=target, model_target=row["path"])
         probe = diagnosis.get("decision") == "PROBE"
         if probe:
-            draft = request("probe", prompt + CONTROL, assignment,
-                            object_schema(content=TEXT, signature=TEXT, control=TEXT))
+            if experiment is not None:
+                from discovery import experiments
+                if not confirm or not experiments.valid(row, experiment):
+                    raise ValueError("Unconfirmed documented experiment")
+                draft = experiment
+                write(directory, "experiment.json", experiment)
+            else:
+                draft = request("probe", prompt + CONTROL, assignment,
+                                object_schema(content=TEXT, signature=TEXT, control=TEXT))
             if not draft["control"].strip() or draft["control"].strip() == draft["content"].strip():
                 job.update(status="DEFER", reason="Missing distinct positive control")
                 return
@@ -115,6 +123,23 @@ def run(parent, row, context, diagnosis, request, journal, job, model, *, dashbo
                     job.update(status="NO_REPRODUCTION", reason="Expected failure did not reproduce")
                 return
             job["reproduced"] = True
+            if experiment is not None:
+                if list(record["tests"].values()) != ["failed"] or len(result["tests"]) != 1:
+                    job.update(status="DEFER", reason="Expected one control and one regression")
+                    return
+                context["observation"] = dict(control="passed", failure=record["excerpt"][:1200])
+                diagnosis = confirm()
+                job["diagnosis"] = diagnosis
+                if diagnosis["decision"] not in ("READY", "PROBE"):
+                    job.update(status="PASS_OVER" if diagnosis["decision"] == "PASS" else "DEFER",
+                               reason=diagnosis["reason"])
+                    return
+                if (not all(diagnosis[k].strip() for k in ("root_cause", "actual", "expected", "regression_test"))
+                        or diagnosis["actual"].strip() == diagnosis["expected"].strip()):
+                    job.update(status="DEFER", reason="Unconfirmed cause of documented failure")
+                    return
+                assignment["diagnosis"] = diagnosis
+                write(directory, "diagnosis.json", diagnosis)
             edit = request("engineering", FIX, dict(assignment, regression=draft, failure=record["excerpt"]),
                            object_schema(before=TEXT, after=TEXT))
             data = blob(row["path"])

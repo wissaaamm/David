@@ -154,6 +154,18 @@ class AutomaticTests(TestCase):
             reason = signals.offline_test(candidate, source, idx, [path], {})
         self.assertEqual(reason, "Missing offline Python modules: pytest_asyncio, yaml")
 
+    def test_pytest_exception_syntax_before_collection(self):
+        path = "tests/conftest.py"
+        example = "    except ImportError, AttributeError:"
+        idx = retrieval.Index({}, {path: ['"""', example, '"""', "except (A, B):"]}, {}, False)
+        self.assertFalse(signals.unsupported_python(idx, [path]))
+        idx.tests[path].append(example)
+        self.assertIn("tests/conftest.py:5", signals.unsupported_python(idx, [path]))
+        result = dict(xml="", returncode=4, excerpt="SyntaxError: multiple exception types must be parenthesized")
+        with TemporaryDirectory() as temp, patch.object(offline, "invoke", return_value=result):
+            with self.assertRaisesRegex(RuntimeError, "unparenthesized exception types"):
+                offline.Snapshot(Path(temp)).execute(b"", [], 30, {})
+
     def test_pytest_conftest_import_error_without_xml(self):
         result = dict(xml="", returncode=4, excerpt="ImportError while loading conftest.py\n"
                       "E   ModuleNotFoundError: No module named 'pytest_asyncio'")

@@ -33,7 +33,9 @@ run_suite() {
     node)
         targets=()
         if [[ "$stage" == regression ]]; then targets=("$testfile"); fi
-        node --test --test-reporter=junit "${targets[@]}" > "$report"
+        # JUnit alone hides module-load errors behind a generic file-level failure.
+        node --test --test-reporter=junit --test-reporter-destination="$report" \
+            --test-reporter=spec --test-reporter-destination=stderr "${targets[@]}"
         ;;
     go)
         export GOTOOLCHAIN=local

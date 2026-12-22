@@ -170,6 +170,8 @@ class Snapshot:
             return {}
         # Importing conftest.py can fail before JUnit initialization (pytest exit 4).
         if result["returncode"] in (2, 4):
+            if "SyntaxError: multiple exception types must be parenthesized" in result["excerpt"]:
+                raise RuntimeError("Pytest collection blocked by unparenthesized exception types")
             missing = re.search(r"ModuleNotFoundError: No module named '([\w.]+)'", result["excerpt"])
             if missing:
                 raise RuntimeError(f"Pytest collection blocked by missing Python module {missing[1]}")
